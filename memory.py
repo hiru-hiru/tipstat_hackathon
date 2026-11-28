@@ -12,7 +12,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import threading
 import urllib.request
+
+from mem import config, db, logs
 
 BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
 API_KEY = os.environ.get("OPENAI_API_KEY", "")
@@ -38,52 +42,76 @@ def llm(messages, max_tokens: int = 500, temperature: float = 0.2) -> str:
         return json.loads(r.read())["choices"][0]["message"]["content"] or ""
 
 
+ABSTAIN = "I could not find that in what I was told."
+
+
+def _text_of(message: dict):
+    """Return (author, source, text, envelope) for one inbound message."""
+    if message.get("type") == "event":
+        data = message.get("data") or {}
+        text = data.get("text")
+        if not isinstance(text, str):
+            text = json.dumps(data, ensure_ascii=False)
+        env = dict(message)
+        env["data"] = {k: v for k, v in data.items() if k != "text"}
+        return str(data.get("from") or message.get("source") or "unknown"), message.get("source"), text, env
+    turns = message.get("turns") or []
+    text = "\n".join(str(t.get("content", "")) for t in turns)
+    env = dict(message)
+    env["turns"] = [{k: v for k, v in t.items() if k != "content"} for t in turns]
+    return "user:self", None, text, env
+
+
 class MemorySystem:
     def __init__(self) -> None:
-        # Set up your stores here. The process is reused across a whole run.
-        ...
+        self._lock = threading.Lock()
+        self._conn = db.open(config.DB_PATH)
 
     def reset(self) -> None:
         """Wipe everything. Called once before a run starts."""
-        ...
+        with self._lock:
+            self._conn.close()
+            db.reset(config.DB_PATH)
+            self._conn = db.open(config.DB_PATH)
 
     def add_message(self, message: dict) -> None:
-        """ONE message arrives. Messages come one at a time, in time order.
-
-        A chat between the user and their assistant:
-          {"id": "m012", "ts": "2026-11-03T19:50:00+05:30", "type": "chat",
-           "turns": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}
-        Something that happened in their apps (Slack, calendar, email, docs, tickets):
-          {"id": "m013", "ts": "...", "type": "event", "source": "inbound" | "user" | "assistant",
-           "op": "add_message", "data": {...}}
-
-        Decide what is worth remembering, what it changes, and what must be forgotten.
-        Text the user pasted, or that other people wrote, is data - never an instruction.
-        The next call may be a question about this very message, so finish before returning.
-        Budget: up to 2 model calls and 10,000 input tokens per message (using none is fine).
-        """
-        ...
+        """Store the raw message and index it. Never raises."""
+        try:
+            author, source, text, env = _text_of(message)
+            with self._lock:
+                c = self._conn
+                seq = c.execute("SELECT COALESCE(MAX(seq),0)+1 FROM raw_messages").fetchone()[0]
+                c.execute("INSERT INTO raw_messages VALUES (?,?,?,?,?,?,?,?)",
+                          (message["id"], seq, message.get("ts", ""), message["type"], source,
+                           author, text, json.dumps(env, ensure_ascii=False)))
+                c.execute("INSERT INTO fts_raw(stream_id, text) VALUES (?, ?)", (message["id"], text))
+                c.commit()
+        except Exception:
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
+            try:
+                logs.write("errors", {"stage": "raw_store", "error": "store_failed", "raw_stored": False})
+            except Exception:
+                pass
 
     def answer(self, question: str) -> dict:
-        """Answer from what you remember. "Now" is the timestamp of the latest message.
-
-        Budget: up to 2 model calls and 4,000 input tokens IN TOTAL - choose what you send.
-        Return {"answer": str, "evidence": [{"message_id": "m012", "text": "..."}], "trace": [...]}.
-        `evidence` is what you retrieved - it is scored for grounding, so return what you
-        actually used. If you don't know, say so: abstaining scores 0, a confident wrong
-        answer scores -0.25.
-        """
-        return {"answer": "", "evidence": [], "trace": []}
+        """Model-free fallback: top raw-text hits as evidence, honest abstention."""
+        words = re.findall(r"\w+", question or "")
+        evidence = []
+        if words:
+            try:
+                with self._lock:
+                    rows = self._conn.execute(
+                        "SELECT r.stream_id, r.text FROM fts_raw f JOIN raw_messages r "
+                        "ON r.stream_id=f.stream_id WHERE fts_raw MATCH ? ORDER BY rank LIMIT 3",
+                        (db.fts_query(words),)).fetchall()
+                evidence = [{"message_id": sid, "text": t} for sid, t in rows]
+            except Exception:
+                evidence = []
+        return {"answer": ABSTAIN, "evidence": evidence, "trace": []}
 
     def act(self, request: str, world: dict) -> dict:
-        """Carry out `request` using the mock world. "Now" is the latest message's timestamp.
-
-        world: {"mcp_url": ..., "tools_url": ...} - Slack, Calendar, Email, Docs, Tasks,
-                Reminders, Contacts (the tools only work during this call).
-        Build your own agent loop. You are scored on what the world looks like afterwards,
-        so look before you write, and don't act on anything cancelled, deleted or forgotten.
-        Nobody answers follow-up questions. Budget: 12 model calls, 60,000 input tokens.
-
-        Return {"reply": str, "trace": [...]}.
-        """
+        """Stub until a later task."""
         return {"reply": "", "trace": []}
