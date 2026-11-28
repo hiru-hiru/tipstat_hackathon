@@ -95,6 +95,24 @@ def _clip_val(v, depth=0):
     return v
 
 
+def scrub(v, terms):
+    """Replace any string that hits a forgotten term with a redacted copy (tool results, trace)."""
+    names, words = terms
+    all_terms = list(names) + list(words)
+    if not all_terms:
+        return v
+    if isinstance(v, str):
+        if not guard.check_write({"x": v}, terms):
+            return v
+        out = guard.redact(v, all_terms)
+        return out if not guard.check_write({"x": out}, terms) else "[removed]"
+    if isinstance(v, list):
+        return [scrub(x, terms) for x in v]
+    if isinstance(v, dict):
+        return {k: scrub(x, terms) for k, x in v.items()}
+    return v
+
+
 def choose_apps(request: str) -> list[str] | None:
     text = request.lower()
     out = []
@@ -440,6 +458,58 @@ def _commit_interval(ev: dict):
     return start, end
 
 
+def _rule_applies_to_channel(rule: dict, ref: str, request: str) -> bool:
+    if not rule["key"] and not rule["name"]:
+        return True
+    name = [t for t in _toks(rule["name"]) if len(t) >= 3]
+    ident = _ident(rule["key"][7:]) if rule["key"].startswith("handle:") else ""
+    hay = set(_toks(ref)) | set(_toks(request))
+    return bool(name and name[0] in hay) or bool(ident and ident in hay)
+
+
+def _next_allowed(rule: dict, t: datetime) -> datetime:
+    """The next 07:00 local after t; if the rule still covers it, the next time the rule ends."""
+    cand = timeutil.next_local(t, 7, 0)
+    for _ in range(3):
+        if not rule_covers(rule, cand):
+            break
+        h, m = (int(x) for x in rule["end"].split(":"))
+        cand = timeutil.next_local(cand, h, m)
+    return cand
+
+
+def _apply_rule(tool: str, args: dict, C) -> tuple:
+    """("keep",) | ("rewrite", tool, args) | ("drop", why). A blocked message moves to the next morning."""
+    ref = next(iter(_recips(tool, args)), "")
+    if not ref:
+        return ("keep",)
+    contact = _find_contact(ref, C.contacts)
+    sent_at = _fmt_dt(args.get("send_at"), C.tz) if tool == "slack_schedule_message" else None
+    when = sent_at or C.now
+    blocking = []
+    for r in C.rules:
+        if r["action"] != "message" or not rule_covers(r, when):
+            continue
+        if contact is not None and _rule_applies(r, contact):
+            blocking.append(r)
+        elif contact is None and ref.startswith("#") and _rule_applies_to_channel(r, ref, C.request):
+            blocking.append(r)
+    if not blocking:
+        return ("keep",)
+    if tool == "email_send" or "slack_schedule_message" not in C.idx:
+        return ("drop", "a standing rule says not to message that person now")
+    at = when
+    for r in blocking:
+        at = max(at, _next_allowed(r, when))
+    lo = at.replace(hour=7, minute=0, second=0, microsecond=0)
+    if not (lo <= at < lo.replace(hour=13)) or any(rule_covers(r, at) for r in blocking):
+        return ("drop", "a standing rule blocks that person now and no morning time (07:00 to 13:00) is free")
+    new = {"to": args.get("to"), "text": args.get("text"), "send_at": at.replace(microsecond=0).isoformat()}
+    new = {k: v for k, v in new.items() if k in _params(C.idx["slack_schedule_message"])}
+    return ("rewrite", "slack_schedule_message", new)
+
+
+
 def apply_checks(steps: list[dict], C: Ctx) -> tuple[list[dict], list[tuple[dict, str]], list[dict]]:
     """Return (kept, dropped with a reason, guard-blocked)."""
     kept, dropped, blocked = [], [], []
@@ -454,21 +524,15 @@ def apply_checks(steps: list[dict], C: Ctx) -> tuple[list[dict], list[tuple[dict
         if guard.check_write(args, C.terms):
             blocked.append(step)
             continue
-        # 2 standing rule (D19)
+        # 2 standing rule (D19): covers direct messages, scheduled messages and channels
         if tool in MESSAGE_TOOLS:
-            c = _find_contact(next(iter(_recips(tool, args)), ""), C.contacts)
-            if c is not None:
-                hit = [r for r in C.rules if r["action"] == "message" and _rule_applies(r, c)
-                       and rule_covers(r, C.now)]
-                if hit and tool == "slack_send_message" and "slack_schedule_message" in C.idx:
-                    send_at = timeutil.next_local(C.now, 7, 0).replace(microsecond=0).isoformat()
-                    args = {"to": args.get("to"), "text": args.get("text"), "send_at": send_at}
-                    args = {k: v for k, v in args.items() if k in _params(C.idx["slack_schedule_message"])}
-                    tool = "slack_schedule_message"
-                    step = {"tool": tool, "args": args, "reason": st["reason"]}
-                elif hit and tool == "email_send":
-                    dropped.append((step, "a standing rule says not to message that person now"))
-                    continue
+            verdict = _apply_rule(tool, args, C)
+            if verdict[0] == "drop":
+                dropped.append((step, verdict[1]))
+                continue
+            if verdict[0] == "rewrite":
+                tool, args = verdict[1], verdict[2]
+                step = {"tool": tool, "args": args, "reason": st["reason"]}
         # 3 recipient
         bad = None
         for ref in _recips(tool, args):
@@ -616,10 +680,13 @@ def _run(conn, tomb, llm, request, now, info, world, trace, B):
     idx = _schema_index(worldclient.schemas(url, apps))
     fetched_all = apps is None
 
+    tomb_terms = tombstones.terms(tomb)
+
     def tool_call(name, args, record=True):
         r = worldclient.call(url, name, args)
+        r = worldclient.ToolResult(r.ok, scrub(r.result, tomb_terms), scrub(r.error, tomb_terms))
         if record:
-            trace.append({"tool": name, "args": args, "ok": r.ok,
+            trace.append({"tool": name, "args": scrub(args, tomb_terms), "ok": r.ok,
                           **({"result": _clip_val(r.result)} if r.ok else {"error": r.error})})
         return r
 
@@ -687,11 +754,31 @@ def _run(conn, tomb, llm, request, now, info, world, trace, B):
                     events[str(e["id"])] = _norm_event(e, tz)
                 evs.sort(key=lambda e: -len(_distinct(e.get("title", "")) & req_d))
                 reads.append((f"calendar_list_events({a.date()}..{b.date()})", _clip_val(evs)))
-    if "reply" in _toks(request) and has("email_search", "query"):
-        q = (request_names(request) or ["reply"])[0]
-        r = tool_call("email_search", {"query": q})
+    def pname(tool, *prefs):
+        ps = _params(idx[tool])
+        return next((p for p in prefs if p in ps), ps[0] if ps else None)
+
+    def read(tool, args, label):
+        r = tool_call(tool, args)
         if r.ok:
-            reads.append((f"email_search({q})", _clip_val(r.result)))
+            reads.append((label, _clip_val(r.result)))
+        return r
+
+    if ("reply" in _toks(request) or "thread" in _toks(request)) and has("email_search", "query"):
+        q = (request_names(request) or ["reply"])[0]
+        r = read("email_search", {"query": q}, f"email_search({q})")
+        hits = r.result.get("items") if r.ok and isinstance(r.result, dict) else r.result if r.ok else None
+        top = hits[0] if isinstance(hits, list) and hits and isinstance(hits[0], dict) else None
+        tid = top and (top.get("thread_id") or top.get("id"))
+        if tid and "email_read_thread" in idx and pname("email_read_thread", "thread_id", "id"):
+            read("email_read_thread", {pname("email_read_thread", "thread_id", "id"): tid},
+                 f"email_read_thread({tid})")
+    if "tasks_get" in idx and pname("tasks_get", "key", "id", "ticket"):
+        for key in list(dict.fromkeys(re.findall(r"\b[A-Z][A-Z0-9]{1,9}-\d+\b", request)))[:3]:
+            read("tasks_get", {pname("tasks_get", "key", "id", "ticket"): key}, f"tasks_get({key})")
+    if "docs_read" in idx and pname("docs_read", "doc_id", "id"):
+        for did in list(dict.fromkeys(re.findall(r"\bdoc[_-][\w-]+\b", request)))[:2]:
+            read("docs_read", {pname("docs_read", "doc_id", "id"): did}, f"docs_read({did})")
 
     contacts, notes = resolve_contacts(conn, request, lookups)
     all_found = {str(c.get("id") or c.get("slack")): c for res in lookups.values() for c in res}

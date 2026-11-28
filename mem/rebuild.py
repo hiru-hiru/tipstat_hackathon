@@ -50,6 +50,7 @@ def rebuild(statements: list[Statement], shared_nodes: set[int], now: datetime) 
     last_changer: dict[tuple[int, str], str] = {}
     spoke: set[tuple[str, int]] = set()         # (author, node) earlier statements
     granted: set[tuple[str, int]] = set()       # owner/attendee handles per node
+    touched: set[int] = set()                   # nodes with any earlier statement
 
     def add_edge(s, value, status, valid_from, relation=None, changed_by=None):
         e = Edge(s.subject_node, relation or s.relation, value, status, valid_from, None,
@@ -70,6 +71,7 @@ def rebuild(statements: list[Statement], shared_nodes: set[int], now: datetime) 
         def finish(code, s=s, node=node, author=author, rel=rel):
             decisions[s.id] = code
             spoke.add((author, node))
+            touched.add(node)
             if rel in _GRANTING and code in _APPLIED and s.value:
                 granted.add((s.value, node))
 
@@ -88,7 +90,7 @@ def rebuild(statements: list[Statement], shared_nodes: set[int], now: datetime) 
         scope = scope_for(rel, node in shared_nodes, is_user)
         if not is_user:
             blocked = scope == "P"
-            if scope == "Sh" and node in shared_nodes:
+            if scope == "Sh" and (node in shared_nodes or (kind == "S" and node in touched)):
                 blocked = not ((author, node) in spoke or (author, node) in granted)
             if blocked:
                 said_evidence(s)
