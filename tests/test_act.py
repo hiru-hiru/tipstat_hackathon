@@ -401,3 +401,79 @@ def test_doc_id_in_request_is_read(env):
     llm = FakeLLM({"plan": [plan(nothing="n/a")], "reply": ["ok"]})
     run(env, w, llm, "Add a comment on the doc doc_77 about timing")
     assert ("docs_read", {"doc_id": "doc_77"}) in w.calls
+
+
+# ---- act fixes: ambiguous candidates, routines, next week, create step
+def _raw(conn, sid, author, text, env="{}"):
+    conn.execute("INSERT INTO raw_messages VALUES (?,?,?,?,?,?,?,?)",
+                 (sid, int(sid[1:]), "2026-11-02T20:05:00+05:30", "event", "inbound", author, text, env))
+    conn.commit()
+
+
+def test_ambiguous_candidates_both_reach_plan_with_memory_lines(env):
+    conn = env[0]
+    edge(conn, node(conn, "person", "handle:@kavya", "Kavya Rao"), "detail", "college friend")
+    edge(conn, node(conn, "person", "handle:@kavya.m", "Kavya Menon"), "detail", "works on payments")
+    w = make_world()
+    llm = FakeLLM({"plan": [plan(nothing="ambiguous")], "reply": ["Which Kavya?"]})
+    run(env, w, llm, "Tell Kavya I'll be late")
+    prompt = json.dumps(llm.calls[0][1])
+    assert "@kavya.m" in prompt and "@kavya |" in prompt.replace('\\"', '"') or "Kavya Rao | @kavya" in prompt
+    assert "college friend" in prompt and "works on payments" in prompt
+    assert sent(w) == []
+
+
+def test_raw_messages_from_handle_disambiguate(env):
+    conn = env[0]
+    node(conn, "person", "handle:@kavya", "Kavya Rao")
+    node(conn, "person", "handle:@kavya.m", "Kavya Menon")
+    _raw(conn, "m015", "@kavya", "gg today, badminton rematch thursday 7:30, same court")
+    w = make_world()
+    llm = FakeLLM({"plan": [plan(("slack_send_message", {"to": "@kavya", "text": "15 mins late"}))],
+                   "reply": ["Sent."]})
+    run(env, w, llm, "I'm playing badminton with Kavya tonight - tell her I'll be 15 mins late.")
+    assert sent(w) == [{"to": "@kavya", "text": "15 mins late"}]
+
+
+def test_routine_statement_in_brief_when_dates_overlap(env):
+    conn = env[0]
+    n = node(conn, "person", "user:self", "Arjun")
+    sid = statement(conn, n, "routine", "gym at 7 pm on weekdays")
+    conn.execute("UPDATE statements SET keywords='gym' WHERE id=?", (sid,))
+    conn.commit()
+    edge(conn, n, "routine", "gym at 7 pm on weekdays", support=[sid])
+    w = make_world()
+    llm = FakeLLM({"plan": [plan(nothing="x")], "reply": ["ok"]})
+    run(env, w, llm, "Block my gym sessions on the calendar for every weekday next week.")
+    assert "gym at 7 pm on weekdays" in json.dumps(llm.calls[0][1])
+
+
+def test_request_dates_next_week_is_monday_to_friday():
+    ds = act.request_dates("Block gym every weekday next week", NOW)
+    assert [d.date().isoformat() for d in ds] == ["2026-11-09", "2026-11-10", "2026-11-11", "2026-11-12",
+                                                   "2026-11-13"]
+
+
+def test_plan_prompt_asks_for_create_step_and_flight_in_brief(env):
+    _flight(env[0])
+    w = make_world()
+    llm = FakeLLM({"plan": [plan(nothing="x")], "reply": ["ok"]})
+    run(env, w, llm, "Set up a 30-minute 1:1 with Nikhil on Friday the 13th, whenever I'm free that day.")
+    text = json.dumps(llm.calls[0][1])
+    assert "nothing may be booked from" in text
+    assert "calendar_create_event" in act.prompts.ACT_PLAN_SYSTEM
+    assert "buffer" in act.prompts.ACT_PLAN_SYSTEM.lower()
+
+
+def test_scheduled_routine_with_future_effective_date_is_in_brief(env):
+    conn = env[0]
+    n = node(conn, "series", "name:gym", "gym")
+    edge(conn, n, "routine", "leg day")
+    conn.execute("INSERT INTO edges(subject_node,relation,value,status,valid_from,valid_to,changed_by,support) "
+                 "VALUES (?,?,?,?,?,?,?,?)", (n, "routine", "gym at 19:00", "scheduled",
+                                              "2026-11-09T00:00:00+05:30", None, None, "[]"))
+    conn.commit()
+    w = make_world()
+    llm = FakeLLM({"plan": [plan(nothing="x")], "reply": ["ok"]})
+    run(env, w, llm, "Block my gym sessions on the calendar for every weekday next week.")
+    assert "Routine: gym at 19:00" in json.dumps(llm.calls[0][1])

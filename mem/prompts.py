@@ -63,7 +63,11 @@ ACT_PLAN_SYSTEM = """You plan tool calls for the user's assistant. Reply with JS
 - If an event is cancelled, do not message its attendees; set "do_nothing_reason" or plan other steps.
 - Times are ISO 8601 with the user's offset. Do not plan anything in the past.
 - To change an existing event use calendar_update_event with its event_id, start and end; do not create a duplicate.
-- Standing rules and commitments under Memory (flights, windows) are binding."""
+- Standing rules and commitments under Memory (flights, windows) are binding.
+- When asked to schedule or block something, plan the calendar_create_event step itself, not only a read of free slots.
+  Choose a start and end that avoid the flight buffer (nothing may be booked from the buffer before a flight) and any
+  window the user named; use calendar_find_free_slots only as an extra read before the create step.
+- Routines under Memory (for example a gym time) give the time to use when the request leaves it out."""
 
 ACT_REPLY_SYSTEM = """Write the assistant's short reply to the user (at most 4 sentences).
 Say what was done, what was not done and why, and who changed any value that was used.

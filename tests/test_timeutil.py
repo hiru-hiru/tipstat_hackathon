@@ -46,3 +46,7 @@ def test_this_weekday_today_before_noon_counts():
 
 def test_nth_rolls_to_next_month():
     assert t.resolve_phrase("2nd", ANCHOR).date().isoformat() == "2026-12-02"
+
+
+def test_next_week_is_monday_midnight():
+    assert t.to_iso(t.resolve_phrase("next week", ANCHOR)) == "2026-11-09T00:00:00+05:30"

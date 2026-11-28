@@ -145,6 +145,10 @@ def request_dates(request: str, now: datetime) -> list[datetime]:
     for w in ("today", "tonight", "tomorrow"):
         if re.search(rf"\b{w}\b", text):
             add(timeutil.resolve_phrase(w, now))
+    if re.search(r"\bnext week\b", text):
+        mon = timeutil.resolve_phrase("next week", now)
+        for i in range(5):
+            add(mon + timedelta(days=i))
     for m in re.finditer(rf"\b(?:(this|next)\s+)?({'|'.join(_WEEKDAYS)})\b", text):
         add(timeutil.resolve_phrase(f"{m[1] or 'this'} {m[2]}", now))
     for m in re.finditer(r"\b(\d{1,2})(?:st|nd|rd|th)\b", text):
@@ -268,6 +272,25 @@ def memory_todos(conn) -> list[str]:
     return out
 
 
+def memory_routines(conn, dates, tz) -> list[str]:
+    """Current routine statements whose effective dates overlap the request's dates (all when no dates)."""
+    out = []
+    for val, vf, vt in conn.execute("SELECT value,valid_from,valid_to FROM edges WHERE relation='routine' "
+                                    "AND status IN ('current','scheduled') ORDER BY id DESC LIMIT 12"):
+        if not val:
+            continue
+        try:
+            lo = _fmt_dt(vf, tz).date() if vf else None
+            hi = _fmt_dt(vt, tz).date() if vt else None
+        except Exception:
+            lo = hi = None
+        if dates and any((lo is None or d.date() >= lo) and (hi is None or d.date() <= hi) for d in dates):
+            out.append(f"Routine: {val}")
+        elif not dates:
+            out.append(f"Routine: {val}")
+    return out
+
+
 def active_rules(conn) -> list[dict]:
     sup_cur, sup_all, any_rule_edge = set(), set(), False
     for status, sup in conn.execute("SELECT status,support FROM edges WHERE relation='standing_rule'"):
@@ -320,6 +343,11 @@ def _memory_text(conn, contact: dict) -> str:
     nid = row[0]
     parts = [row[1], row[2]]
     parts += [r[1] or "" for r in _edges(conn, nid, ("current", "replaced"))]
+    handle = _ident(contact.get("slack")) or _ident(contact.get("email"))
+    if handle:
+        parts += [r[0] or "" for r in conn.execute(
+            "SELECT text FROM raw_messages WHERE author LIKE ? OR envelope LIKE ? ORDER BY seq DESC LIMIT 20",
+            (f"%{handle}%", f"%@{handle}%"))]
     for v, q, kw in conn.execute("SELECT value,user_quote,keywords FROM statements WHERE subject_node=? "
                                  "OR context_node=?", (nid, nid)):
         parts += [v or "", q or "", kw or ""]
@@ -345,7 +373,8 @@ def resolve_contacts(conn, request, lookups: dict) -> tuple[list[dict], list[str
         for c in pool:
             skip = set(_toks(c.get("name", ""))) | {name.lower()}
             words = {t for t in req_toks if len(t) >= 4 and t not in guard.STOPWORDS} - skip
-            scored.append((len(words & set(_toks(_memory_text(conn, c)))), c))
+            mem = {t[:5] for t in _toks(_memory_text(conn, c))}
+            scored.append((len({w[:5] for w in words} & mem), c))
         top = max(s for s, _ in scored)
         winners = [c for s, c in scored if s == top]
         if top > 0 and len(winners) == 1:
@@ -723,6 +752,7 @@ def _run(conn, tomb, llm, request, now, info, world, trace, B):
             brief += [c for c in e["changes"]][:2]
     for t in memory_todos(conn)[:8]:
         brief.append(f"To-do: {t}")
+    brief += memory_routines(conn, dates, tz)
 
     # --- reads
     reads: list[tuple[str, object]] = []
@@ -784,8 +814,9 @@ def _run(conn, tomb, llm, request, now, info, world, trace, B):
     all_found = {str(c.get("id") or c.get("slack")): c for res in lookups.values() for c in res}
     ambiguous_contacts = [c for k, c in all_found.items() if k not in {str(x.get("id") or x.get("slack"))
                                                                          for x in contacts}]
-    for c in contacts:
+    for c in contacts + ambiguous_contacts:
         c["_mem"] = _memory_text(conn, c)
+    shown = contacts + [dict(c, name=f"{c.get('name')} (ambiguous, do not send)") for c in ambiguous_contacts]
     for ev in mem_events:
         if ev["id"] not in events and not ev["cancelled"] and ev["start"]:
             events[ev["id"]] = {"id": ev["id"], "title": ev["title"], "start": ev["start"], "end": ev["end"]}
@@ -800,7 +831,7 @@ def _run(conn, tomb, llm, request, now, info, world, trace, B):
     brief_items = len(brief)
 
     def plan_call(extra_user=None, results=None):
-        msgs = _plan_messages(request, now, brief, reads, contacts, notes, idx)
+        msgs = _plan_messages(request, now, brief, reads, shown, notes, idx)
         if results:
             msgs.append({"role": "user", "content": "Results so far (data): " + _short(results, 1500) +
                          "\nPlan only the remaining steps."})

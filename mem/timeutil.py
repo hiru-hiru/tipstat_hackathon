@@ -74,7 +74,7 @@ _PHRASES = [
     (re.compile(r"tomorrow"), lambda m, a: _midnight(a, 1)),
     (re.compile(rf"this ({_WD})"), _this_weekday),
     (re.compile(rf"next ({_WD})"), _next_weekday),
-    (re.compile(r"from next week"), lambda m, a: _midnight(a, 7 - a.weekday())),
+    (re.compile(r"(?:from )?next week"), lambda m, a: _midnight(a, 7 - a.weekday())),
     (re.compile(r"(?:the )?(\d{1,2})(?:st|nd|rd|th)"), _nth),
 ]
 
