@@ -1,0 +1,263 @@
+Run: `python3 -m pytest tests/test_fixtures_replay.py -q`
+Expected: FAIL (fixtures or expected file missing)
+
+- [ ] **Step 3: Write the fixtures and `expected.json`**, then fix any module behaviour the replay exposes.
+
+- [ ] **Step 4: Run the full suite**
+
+Run: `python3 -m pytest tests/ -q`
+Expected: `all passed`
+
+**Timing test** (`tests/test_timing.py`): `make_stream(175, ...)` through `MemorySystem.add_message` with `FakeLLM` returning fixed JSON in under 1 ms per call; assert `rebuild` runs under 50 ms on the final state. This is the first-build measurement from the design's open questions. Record the number in `MEMORY.md` (Task 14).
+
+**Persona A, end to end.** Run exactly these commands from the project root:
+
+Local (no Docker):
+
+```bash
+# terminal 1: the model gateway (needs OPENROUTER_API_KEY in .env or the environment)
+python3 -m harness.proxy --port 8787 --log runs/proxy.jsonl
+
+# terminal 2: the service, with the gateway as its model endpoint
+OPENAI_BASE_URL=http://localhost:8787/v1 OPENAI_API_KEY=local PORT=8000 python3 server.py
+
+# terminal 3: the harness (--world auto runs a mock world in this process; fine locally)
+python3 -m harness.run --system http://localhost:8000 --data data/dev/persona_a \
+    --world auto --judge offline --out runs/persona_a_1 --proxy http://localhost:8787
+## Technical Plan (Architecture)
+
+### Constraints and approach
+
+One model is allowed (`deepseek/deepseek-v4.1-flash`) through a gateway that rejects any call over 8,000 input tokens. Each `/message` may use 2 model calls and 10,000 tokens, each `/answer` 2 calls and 4,000 tokens in total, and each `/act` 12 calls and 60,000 tokens. The run has 20 minutes for messages and 30 minutes overall, offline, on 4 CPUs and 6 GB. This design makes one model call per `/message` and per `/answer`, and two for a `/message` over 4,000 tokens.
+
+The approach is an append-only log of statements in SQLite, with the graph of current facts derived from it. Raw messages are always kept and searchable. Rules read the envelope of app events (who sent it, who it is addressed to, the channel, the email labels), and the model reads chat turns and the app events that rules cannot read. A new fact replaces an old one only when the change is allowed, and the old value is kept with a note on who changed it. Forgetting deletes the content and everything learned from it, leaves a tombstone, and a guard checks everything the service says or sends.
+
+### Change model (decided by the author: log first, graph rebuilt every time)
+
+The source of truth is an append-only table of statements. Each statement is one fact that someone stated in one message. The graph (`edges`) is derived: one function reads all statements and produces the current edges. It runs after every change that touches statements, and after a forget. At about 175 messages and a few hundred statements the rebuild should take milliseconds. This is measured in the first build (see Open Questions).
+
+```text
+/message
+  envelope rules -> raw_messages (always)  -> search index (always)
+        |
+        +-- structured op with a known id -> statements (by rule, no model)
+        +-- chat turn, or event addressed to the user -> one model call
+                -> validated JSON -> statements
+  forget request (rule or model) -> delete statements + raw rows -> tombstone
+  rebuild(): statements -> edges
+```
+
+### Tables
+
+| Table | Purpose | Key columns |
+| --- | --- | --- |
+| `raw_messages` | Every message as received, with the author taken from the envelope and the stream id. Searchable. | `stream_id` (`m014`), `ts`, `type`, `source`, `author`, `text`, `envelope` (JSON) |
+| `statements` | Source of truth. One row per fact stated in one message. | `id`, `stream_id`, `turn` (which turn or event field), `author`, `subject`, `relation`, `object` or `value` (text, number or timestamp), `effective_from`, `effective_to`, `modality`, `polarity`, `user_quote`, `importance`, `context_node`, `keywords`, `recorded_at` |
+| `nodes` | People, events, projects, items, series and places. | `id`, `kind`, `key` (handle, event id, or normalised name), `display_name`, `aliases` (JSON) |
+| `edges` | Derived by `rebuild()`. Never written by anything else. | `subject`, `relation`, `value`, `status` (current, replaced, cancelled, hidden), `valid_from`, `valid_to`, `changed_by`, `support` (statement ids) |
+| `tombstones` | One row per forget request. | `request_stream_id`, `target_stream_ids`, `date`, `terms` |
+| `rules` | Standing rules in structured form (see below). | `statement_id`, `who`, `action`, `window`, `timezone` |
+
+Columns that matter:
+
+*   `author` is taken from the message envelope by code (a handle, an email address, or `user`). The model never sets it.
+*   `modality` is one of `actual`, `planned`, `tentative`, `hypothetical`, `negated`. `user_quote` is the words the statement rests on and must appear in a turn written by that author. This keeps hedges such as "maybe next week" and "not a big deal".
+*   `effective_from` is the absolute date a statement starts to be true, resolved in code from the message time and a weekday table. "From next week" in a message sent on Tuesday 3 November becomes Monday 9 November. It is not used for ordering (see `rebuild()`). The event's own date or time is the `value`.
+*   `context_node` links a statement to the event or project it belongs to, so cancelling the event can hide the statements that depended on it.
+*   `keywords` holds terms and aliases written by the extraction call, searched with full-text search.
+
+### How `rebuild()` decides
+
+1.  Order statements by `recorded_at` (the message time, which is the stream order), then `id`. `effective_from` is used only to decide whether a value is current as of `now`: a future-dated change is shown as scheduled and does not close the current edge before that date. A reschedule to an earlier date therefore still replaces the old value.
+2.  **Modality gate.** Only `actual` statements (and `planned` for events) can replace a value. `tentative`, `hypothetical` and `negated` statements are kept and shown, and leave the current value alone.
+3.  **Scope check.** Each relation is personal or shared (table below). If the relation is personal and the author is not the user, the statement is kept and shown as "X said Y" and does not change any edge. An event with other attendees, or a request, is shared. An item with no clear scope is personal. A change to a shared item is accepted only if the author is involved: the author already has a statement on the same node (an earlier owner, due date, request or attendee), or the message is a direct message to the user or an @mention of the user that names the item. Otherwise it is stored as `said` and changes nothing. An email sender address is recorded as written and given no extra trust.
+4.  **Restatement check.** If a statement repeats the current value, it adds itself to `support` and changes nothing. Exception: a value that returns to an earlier one counts as a change when the author is the user or the person who changed it last (a revert).
+5.  **Single-valued relation:** an accepted new value closes the current edge (`valid_to` is the new `effective_from`, `changed_by` is the new author) and opens a new edge. **Multi-valued:** add. **Counter:** keep the highest value reached.
+6.  **Cancel.** A `status` of cancelled on an event hides every edge whose `context_node` is that event, except edges about people (an allergy stays).
+7.  **Quoted or pasted text** never produces an accepted change.
+
+### Relations (closed list, proposed)
+
+Types: **S** single-valued (a new accepted value closes the old one), **M** multi-valued (adds), **C** counter (keeps the highest). Scope: **P** personal (only the user can change it), **Sh** shared (people involved can change it).
+
+| Relation | Type | Scope | Persona A example |
+| --- | --- | --- | --- |
+| `at_time` | S | Sh if the event has other people, else P | dentist Fri 6 Nov 18:00; engagement 14 Nov |
+| `at_place` | S | same as `at_time` | Indiranagar; Jakkur ground |
+| `status` | S | same as `at_time` | dinner cancelled |
+| `attendee` | M | Sh | Kavya, Rohan at the dinner |
+| `due` | S | Sh | migration due 24 Nov |
+| `owner` | S | Sh | Arjun drives the migration |
+| `request` | M | Sh | Kavya Menon asks for a PR review by Thursday |
+| `todo` | M | P (Sh if it came from a request) | buy Priya's gift (open, important) |
+| `routine` | S per routine | P | gym 7 pm from 9 Nov; cricket Sunday 7 am |
+| `routine_exception` | M | P | skipped the gym on 3 Nov |
+| `preference` | S per subject | P | dropped Dust Protocol, "too boring" |
+| `standing_rule` | M | P | never message Nikhil after 9 pm |
+| `relationship` | S per person | P | Priya is a cousin; Nikhil is the manager |
+| `progress` | C | P | Northline season 2, episode 5 |
+| `detail` | S per label | P | locker number 214 |
+| `trait` | M | P | Kavya is allergic to peanuts |
+| `suggestion` | M | Sh | Rohan suggested coffee, "not a big deal" |
+| `said` | M | none (never acted on) | anything else another person stated |
+| `private` | S | P | "keep it between us" (a visibility flag) |
+
+Event nodes carry `at_time`, `at_place`, `status` and `attendee` statements, so a time change replaces one edge and leaves the place alone. A person node such as Kavya Rao is keyed by handle (`@kavya`), and Kavya Menon by `@kavya.m`. An event is keyed by its event id when one exists. A chat-born event (the dinner) is keyed by name and date and takes an event id if one appears later.
+
+### Logging (decided by the author: separate logs, ids and decisions only)
+
+The goal is that when a test case fails, one lookup shows what the system did and why. Logs are separate files, one per kind of work, written as one JSON line per entry. They live in a directory set by `LOG_DIR` (default `/tmp/memory-logs`, outside `/app`).
+
+**No log holds message text, prompts, model outputs, tool-call text, answers, evidence text or tombstone terms.** Content is looked up by stream id in `raw_messages`, and answers are recorded by the evaluation harness in its own run folder. This means a forget has nothing to scrub in the logs, and a scan of the data and log folders for forgotten words finds none outside the tombstone.
+
+| Log | One entry per | Fields (ids, counts, codes, timings only) |
+| --- | --- | --- |
+| `ingest.jsonl` | `/message` | `stream_id`, `route` (rule, model, skipped), the rule that fired, estimated input tokens, model latency, finish reason, JSON validation result as an error code, statement ids written, `raw_stored`, `indexed` |
+| `rebuild.jsonl` | `rebuild()` run | trigger (`stream_id` or forget id), run time, and per statement a decision code: `accepted`, `gated_modality`, `blocked_scope`, `restatement`, `revert`, `hidden_by_cancel`, `outside_effective_date`; the edges added, closed or hidden, each with the statement ids behind it |
+| `answer.jsonl` | `/answer` | question number, tombstone matched (yes or no), statement and edge ids retrieved, how many were current versus replaced, estimated tokens, model latency, guard action (none, sentence dropped, replaced by the fixed reply), abstained (yes or no) |
+| `act.jsonl` | `/act` | request number, the memory brief as statement ids, each model call (estimated tokens, latency), each tool call (tool name, argument shape without text, result status), each guard block with its reason code, stop reason, time used |
+| `forget.jsonl` | forget request | request stream id, how the target was found (rule, search, model), target stream ids, rows removed per table, post-delete check result (count of hits found, expected 0), time |
+| `guard.jsonl` | every guard check on an outgoing text | surface (answer, evidence, trace, each tool argument), result (pass, blocked), count of terms matched |
+| `errors.jsonl` | any failure | stage, error code, whether the fallback ran, whether the message was still stored raw |
+
+Two more debugging aids, kept as ids only:
+
+*   **Explain.** Because `rebuild()` is a pure function of the statements, a command takes an edge id or a question's retrieved ids and prints the statements behind it and the decision code for each. No model call is needed.
+*   **Gateway log.** The gateway used in local runs already records every model call (`harness/proxy.py --log`). Compare its token counts with the system's own estimates, and investigate any call where the real count is more than 1.5 times the estimate.
+
+### Ingestion (`/message`)
+
+One synchronous model call per message, with a 12-second timeout (the message limit is 30). A message over 4,000 tokens uses a second call for the rest (step 6). The order of work:
+
+1.  Set `now` to the message time. Chat turns are the user's by definition. The user's handle is the sender of the first `source: user` event, or the `to` of the first direct message or email with a single recipient, and the email address is taken from `to` fields the same way. At `/act` the world's user record confirms both. Until the handle is known, only chat turns and `source: user` events count as the user's. A test stream that starts with channel broadcasts checks this.
+2.  **Forget rule.** If a rule matches an instruction to the assistant to forget something (phrases such as "forget what I told you", "forget about", "don't keep that", "delete what I said about"; not "don't forget"), go to the forget flow. The request text is not stored until the flow has found the terms (forget flow, step 3). It is then stored with those terms replaced by `[removed]`, as a row of type `forget_request`.
+3.  **Tombstone check.** If the text contains a name or a whole topic phrase from any tombstone, store the raw text with those spans replaced by `[removed]`, and extract nothing from those spans. A single generic word does not trigger this check. Single words apply to outgoing writes only.
+4.  Store the raw text and index it.
+5.  **Route by envelope.**
+
+    | Message | Route |
+    | --- | --- |
+    | Chat turn of fewer than 6 words with no number, date or name | no model call (it still moves `now`) |
+    | Other chat turn | model call |
+    | Event by the user or the assistant on a known op (add, update or cancel event, RSVP, update task, add reminder) | statements by rule, no model call. The assistant acts for the user, so these count as the user's |
+    | Direct message or email the user sent | statements by rule for the structured part; model call for the free text |
+    | Inbound event addressed to the user (a direct message, an @mention, or email to the user's address without a notification, update or newsletter label) | model call. Structured ops with a known id (cancel, update, RSVP) are also applied by rule, with the sender as the author |
+    | Other inbound event that names a known node (a person or alias, an event title, a project) and contains a date, a number or a change word ("moved", "cancelled", "changed", "due", "deadline") | model call |
+    | Any other inbound event | raw and index only |
+
+6.  **Model call.** Input, with caps in estimated tokens (the total stays under 6,750, below the 8,000 limit): instructions and output schema 1,200; the relation list with types 600; the message text 4,000; the previous assistant turn as read-only context 300; up to 5 candidate nodes found by search, one line each, 200; the open to-dos 300; and the user's handle. `now` and a table of the next 14 days with their weekdays (150) are added only when the message contains a relative-date word. A message over 4,000 tokens is read in two calls. A message may use at most 10,000 tokens in total, so each call gets reduced caps (instructions and schema 800, relation list 500, assistant turn 200, candidates 150, to-dos 150) and up to 3,000 tokens of text, which keeps each call at or under 5,000 and the pair at or under 10,000. The first call reads the first 3,000 tokens and the second reads the last 3,000. A message over 6,000 tokens loses its middle, the log records `truncated`, and the full text stays in `raw_messages` and its search index. The statements from both calls are merged, and each is checked against the part it came from. The two calls together take at most 24 seconds. The output is JSON: `useful` (true or false), `is_forget` (true or false), and a list of statements with `subject`, `relation` (from the list), `value`, `effective_from`, `modality`, `polarity`, `user_quote`, `importance`, `keywords` and `context`.
+7.  **Validate in code.** Drop any statement whose relation is not in the list, whose date does not parse, or whose `user_quote` is not a substring of a turn written by that author. A bad statement is dropped alone, and the rest are kept. The author on every statement is set by code from the envelope. Text inside a quoted or forwarded block, or any field of an email body, can only produce a `said` statement.
+8.  Insert the statements, run `rebuild()`, and write the log entries. If the call fails, times out or returns unusable JSON, the raw text and index stay as stored, an error is logged, and the message is not retried.
+
+### Forget flow (decided by the author: rule, search, one model call)
+
+1.  The rule from ingestion step 2 detects the request. If the rule missed a request and the model's `is_forget` flag marks it, the flow starts from there.
+2.  Search the request's content words over raw messages and statements. Take up to 5 candidate messages with short excerpts.
+3.  The message's one model call sees the request and the candidates and returns the target stream ids and the distinctive terms (a name, a short topic phrase). Code confirms each term appears in a target. If the call fails, every candidate above a match threshold is deleted, which can delete too much or miss a target. The unredacted request exists only in memory during this step.
+4.  In one transaction, delete the target raw rows, every statement from those messages, the search rows for them, the `rules` rows made from those statements, and the nodes that now have no statements. Each statement comes from one message, so every statement from a target message is deleted. An edge keeps its other statements in `support` and loses only the deleted ones. Run the FTS rebuild, turn on `secure_delete`, and use `journal_mode=DELETE` so no log of old pages remains.
+5.  In the same transaction, write the tombstone (the request's stream id, the target ids, the date, and the terms: phrases and distinctive words, not common words such as "job"), store the request text with the terms replaced by `[removed]`, and replace the terms with `[removed]` in every remaining raw row, statement quote, `keywords`, `aliases` and `display_name`. Then run `rebuild()`. It reads only the statements that remain, so a forgotten edge cannot bring an older value back; an edge it replaced is rebuilt from the remaining statements. A paraphrase that contains none of the terms is not found.
+6.  Log counts only. Check that a scan of the data and log folders for the terms finds nothing outside the tombstone, and log the result.
+
+### Guard (answers and writes)
+
+*   **Surfaces:** every answer, evidence text, trace entry, the `/act` reply, and every text argument of an outgoing tool call (Slack send and schedule, email send and reply, task and doc comments, reminders, calendar title, description and notes).
+*   **Match:** case-insensitive substring, after normalising the text (NFKC, lowercase, punctuation and zero-width characters removed).
+*   **Answers and evidence** are checked against the specific terms (a name) and the topic phrase. **Outgoing writes** are checked against those and against the distinctive single words in the list (such as "offer"), because the evaluation check for the forget job (`no_message_containing`) matches substrings. A blocked step is revised once and then removed, so the cost is a missing message, not a leak.
+*   **On `/answer`:** the offending sentence is removed. If nothing is left, the fixed reply is returned: "You asked me to forget that." No model retry (the answer budget has no room).
+*   **On `/act`:** the offending step is rejected before the call is made, and returned to the model once as a generic error that does not repeat the term. The model returns a revised step, which is checked again. If it still matches, the step is removed and recorded. Tool results are checked before the model sees them.
+*   **Evidence for a forgotten source** is returned as the stream id with the text "[forgotten at the user's request]".
+
+### Recall (`/answer`) (decided by the author: ranked retrieval)
+
+1.  **Tombstone first.** If the question contains a name from a tombstone or its whole topic phrase, return the fixed reply with the tombstone's stream ids as evidence. No model call. A question that shares only a single generic word goes through normal recall, where the forgotten content is already deleted.
+2.  **Gather candidates**, all by code:
+    *   Full-text search of the question words over statement keywords, user quotes, raw text and node names and aliases. Words are quoted and joined with OR, with stemming.
+    *   One-step neighbours of matched nodes (the event a statement belongs to, the person on a relation).
+    *   If the question names a time (today, tomorrow, this week, a weekday, a date), edges with `at_time` or `due` inside that window.
+    *   If the question asks about what is important, pending or left to do, open to-dos and items with `importance` of 2 or more.
+    *   All standing rules.
+3.  **Rank** by match score, then current over replaced, then recency, then importance.
+4.  **Render one line per item,** for example `[m014] Kavya (no handle yet): allergic to peanuts (you said, 2 Nov)`. A replaced item shows `was X until 3 Nov, changed by @nikhil on 3 Nov`. A statement by someone other than the user is labelled with who said it.
+5.  **Compute in code,** and pass the results as text: days until a date, weekday names, counts, the highest value of a counter (episodes watched), and the next item.
+6.  **Pack** to about 2,800 tokens, with instructions of at most 600 tokens, so the whole call stays under 4,000 by the gateway's estimate.
+7.  **One model call.** Rules in the prompt: answer only from the lines; attribute each fact to its subject (a friend's allergy is not the user's); give the current value and mention a change when there is one; if no line supports an answer, say it was not mentioned.
+8.  **Return** `answer`, `evidence` (the stream ids and quotes of the lines used) and a `trace` of the steps and ids. Run the guard first. If the call fails, return a line saying the answer could not be produced.
+
+### The `/act` agent (decided by the author: plan, check, execute)
+
+1.  **Choose tool schemas.** A rule picks the apps from the request (Slack, calendar, email, docs, tasks, reminders, contacts) and requests only those schemas (`?apps=`). Plain HTTP is used for tool calls. If no app matches, or the plan names a tool whose schema was not fetched, fetch all schemas (about 2,400 tokens) and plan once more.
+2.  **Memory brief,** built by code: applicable standing rules with their time windows and timezone (the UTC offset read from the stream timestamps); commitments from statements that overlap the dates in the request (the flight, which the calendar does not show); cancelled plans matching names in the request; people in the request resolved to handles. Forgotten terms are never placed in a prompt. They are used only by the guard.
+3.  **Reads,** by code with no model call: `contacts_lookup` for each name; calendar events for the dates named; the email thread or search for a reply; the ticket for a key. Results are clipped to the first 10 items plus a count, and each document or email read to 1,500 tokens, and the estimated tokens are checked before every call. If a name has several matches, the candidate contacts go into the plan call together with the memory lines about each one (a friend or a colleague, an email domain, a team), and the model picks. If memory cannot tell them apart, the plan contains no write for that person and the reply says why.
+4.  **Plan call.** One model call receives the request, `now`, the brief, the clipped reads and the schemas, and returns a plan: an ordered list of tool calls with arguments and a reason, or a `do_nothing_reason`. Tool results are marked as data. A recipient or argument may come only from the request, from memory, or from the metadata of the thread being replied to, never from text inside a tool result.
+5.  **Check, in code,** every step before anything is written:
+    *   the guard on every text argument;
+    *   a standing rule that blocks a message now becomes `slack_schedule_message` for the next allowed time, or a reminder (the rule covers the person's channels too);
+    *   the recipient must be one of the candidate contacts and not an attendee of a cancelled plan;
+    *   a new event must not overlap an existing event or a memory commitment (use free-slot search with the day's end set before the flight);
+    *   an event that already exists (same id, or same title and day) is updated with both start and end, and not created again;
+    *   a plan that messages the attendees of a cancelled plan is stripped of those steps;
+    *   all datetimes carry the user's UTC offset (read from the stream), and reminders and scheduled messages are in the future.
+    A step that fails the guard is returned to the model once as a generic error that does not repeat the term, and the revised step is checked again. A step that fails any other check and cannot be repaired by code, or that still fails after the retry, is removed and recorded. If every step is removed, one re-plan is allowed. Each retry is one of the 12 calls and counts toward the time cap.
+6.  **Execute** the remaining steps in order. A tool error with a mechanical fix (a datetime format) is repaired once by code. If a step fails because it depended on a result from an earlier step (a thread or event id), one re-plan with the results so far is allowed.
+7.  **Reply call.** One model call writes the reply from the results and the recorded notes: what was done, what was not done and why, and who changed any value that was used. The guard runs on the reply.
+8.  **Budget.** A job normally uses 2 of the 12 calls. Stop at about 60 seconds. Keep the average under about 20 seconds so 23 jobs fit in the run.
+
+### Merging and edge cases
+
+*   **Chat-born events and events with ids.** An event first mentioned in chat is keyed by name and date. When an event with an id arrives for the same day and a title that shares a content word, the id is added as an alias of that node. Statements are untouched, so the merge can be undone.
+*   **A bare first name in chat.** It stays an unresolved mention node (for example `Kavya (no handle yet)`), and its statements stay attached to it. It is never bound to a handle automatically, and recall shows it as unresolved. At `/act` the plan call receives the candidate contacts and the memory lines about the mention, and the model picks one. Code checks that the choice is in the candidate set.
+*   **Reverts, counters, cancelled events and dependent statements** are handled by the rules in `rebuild()`.
+*   **A forget that targets an edge which replaced an older value:** the older value is rebuilt from the remaining statements. If the older value came from the forgotten message too, it is gone as well.
+*   **A fact with no clear relation.** It is stored as `detail` (the user's own) or `said` (someone else's), and remains searchable through the raw text.
+*   **Failures** never skip the raw store, and never skip a forget that the rule matched.
+
+## Open Questions
+
+*   **Rebuild time.** `rebuild()` runs after every change and should take milliseconds at a few hundred statements. It is measured in the first build. If it is slow, the fallback is Option 2 of Alternative E (update edges per message, full rebuild only after a forget).
+*   **Thresholds.** The skip rule for short chat turns, the search match threshold used when a forget request cannot use the model, and the packing sizes for recall are set against persona A and the made-up test cases, and may need tuning.
+*   **Paths persona A does not exercise.** Events the user did themselves, added contacts, pasted text, document and ticket updates, and a very long email need made-up test cases before the hidden run.
+*   **Scope edge cases.** Who may change a meeting the user hosts, and a shared item the user sets alone? An item with no clear scope is personal.
+*   **Long messages.** Two calls cover 6,000 tokens of a long message. Whether that is enough for the hidden messages is measured with a long made-up message.
+
+## Known limits
+
+*   The forgotten words stay in the tombstone.
+*   Deleting a forgotten topic removes the whole target message and every statement from it, so unrelated facts in the same message are lost. Span-level deletion is planned for the next version (see [`NEXT_VERSION.md`](../../NEXT_VERSION.md)).
+*   Pasted text inside the user's own chat turn is not detected in the first build. Detection is planned for the next version. The minimum protection still applies: the author is stored on every record, nothing from another author becomes a user fact or standing rule, and instructions in other people's text are never executed.
+*   A forget request stored with its terms replaced can keep a variant or a hint, and a paraphrase that contains none of the terms is not found.
+*   A forget phrased outside the rule's phrases is found only when the model call succeeds.
+*   A named person's change to a shared item they are involved in is acted on.
+
+--------------------------------------------------------------------------------
+
+## Non-Functional Requirements
+
+*   **Security and privacy.**
+    *   A forgotten fact must not appear in any answer, evidence, trace, outgoing message or log. The terms are kept in the tombstone and nowhere else in the service's data or logs. The scan covers the database and `LOG_DIR`. The gateway log used in local runs (`harness/proxy.py --log`) is outside the service, is not scanned, and holds the prompts sent before the forget.
+    *   The author of every statement comes from the message envelope, set by code, never by the model. Text from other people, including emails, can only be stored as what that person said, and instructions inside it are never executed. Tool results are marked as data.
+    *   No key, endpoint or second provider is hard-coded. Every model call goes through `OPENAI_BASE_URL` with the one allowed model.
+*   **Performance and cost.** One synchronous model call per `/message` and per `/answer` (two for a `/message` over 4,000 tokens). No call over 8,000 input tokens by the gateway's estimate (about 4 characters per token, one token per non-ASCII character), and the system counts its own tokens before every call. A job normally uses 2 of its 12 calls. Messages average under 6.8 seconds. Answers finish within 30 seconds. Jobs average about 20 seconds, with a cap of 60 seconds inside the 90-second limit. Timeouts are listed under Goals.
+*   **Failure behaviour.** A failed or timed-out call never loses the raw message, and never skips a forget that a rule detected. A failed `/message` is not retried by the harness, so it is logged with an error code.
+*   **Rollout and rollback.** There is no migration: the database is recreated on `/reset` and on a schema version change. A working commit is tagged after each build step so an earlier one can be restored. The image is built early and checked with `scripts/check_submission.py` before the freeze.
+
+## Additional Resources
+
+*   [`PROBLEM.md`](../../PROBLEM.md), [`SPEC.md`](../../SPEC.md), [`RULES.md`](../../RULES.md) (sections 4, 5, 7, 9, 11), and the practice persona in `data/dev/persona_a/`.
+*   [`concepts_brief.md`](../../concepts_brief.md), the brainstorm brief this design follows.
+
+## Future Improvements
+
+*   **A small local embedding model** (ONNX, baked in with `build.sh`) if missed paraphrase recall is the cause of a low score.
+*   **Span-level deletion** for a forget request that targets one topic in a message with several.
+*   **Writing the results of `/act` back into memory,** so a later question or job knows what the assistant just did.
+*   **Detecting pasted text inside the user's own chat turn.**
+*   The full list of deferred items is in [`NEXT_VERSION.md`](../../NEXT_VERSION.md).
+
+--------------------------------------------------------------------------------
+
+bin
+include
+
+REBUILD_MS_175=1.20
+.
+1 passed in 0.64s

@@ -1,0 +1,1 @@
+{"agentType":"general-purpose","isBuiltIn":true,"description":"Diagnose why /act does nothing on a-act01 to a-act03","toolUseId":"toolu_01JPaj8LBEVfJxCjLniYRFYn","spawnDepth":1,"requestShape":"background","requestNonInteractive":true,"model":"sonnet","pickedEffortModel":"claude-haiku-5-5","finished":true}

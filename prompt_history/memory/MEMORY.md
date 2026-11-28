@@ -1,0 +1,1 @@
+- [Remind at 50% context](remind-context-50-percent.md) — tell user when context window hits 50%

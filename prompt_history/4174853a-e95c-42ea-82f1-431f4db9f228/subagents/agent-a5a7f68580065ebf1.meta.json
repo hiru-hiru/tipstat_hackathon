@@ -1,0 +1,1 @@
+{"agentType":"general-purpose","isBuiltIn":true,"description":"V1 fix: forget redaction, reset, leak cleanup","toolUseId":"toolu_011fCf5ecKuAnWGweuc1a81W","spawnDepth":1,"requestShape":"background","requestNonInteractive":true,"model":"sonnet","pickedEffortModel":"claude-haiku-5-5","finished":true}

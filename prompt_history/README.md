@@ -1,11 +1,10 @@
-# Put your coding-agent session history here before submitting
+# prompt_history
 
-We read it to understand how you approached the problem (it's part of the design review
-and the interview). Include only this project's sessions.
+`session-transcript.jsonl` is a copy of the Claude Code coding-agent session transcript (one JSON event per line) for this project, exported as required by CLAUDE.md.
 
-- **Claude Code:** session files are JSONL under `~/.claude/projects/<this-project-folder>/`. Copy them here.
-- **Codex CLI:** sessions are under `~/.codex/sessions/`. Copy the ones from today.
-- **OpenCode:** export the session (`/export` or the sessions folder) and copy it here.
-- **Cursor / others:** export or copy-paste the chat into a .md file here.
+Redaction, applied by a script before saving:
+- the author's email address was replaced with `[email removed]`
+- the home directory path `/Users/apple` was replaced with `~`
+- strings that look like API keys (`sk-` / `sk-or-` prefixes, and long tokens next to KEY/TOKEN/SECRET names) were replaced with `[secret removed]`
 
-Check the exact paths for your tool version; anything readable (JSONL, MD, TXT) works.
+The content is otherwise unmodified.

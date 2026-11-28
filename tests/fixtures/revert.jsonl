@@ -1,0 +1,3 @@
+{"id": "m001", "ts": "2026-11-03T09:00:00+05:30", "type": "event", "source": "user", "op": "add_task", "data": {"id": "t1", "title": "Tax filing", "due": "2026-11-10", "owner": "@me"}}
+{"id": "m002", "ts": "2026-11-03T10:00:00+05:30", "type": "event", "source": "user", "op": "update_task", "data": {"id": "t1", "title": "Tax filing", "due": "2026-11-12"}}
+{"id": "m003", "ts": "2026-11-03T11:00:00+05:30", "type": "event", "source": "user", "op": "update_task", "data": {"id": "t1", "title": "Tax filing", "due": "2026-11-10"}}

@@ -1,0 +1,1 @@
+{"agentType":"general-purpose","isBuiltIn":true,"description":"Fix /act so persona A jobs a-act01 to a-act03 act","toolUseId":"toolu_01PxKjudD15FbFCdRdAroM5C","spawnDepth":1,"requestShape":"background","requestNonInteractive":true,"model":"sonnet","pickedEffortModel":"claude-haiku-5-5","finished":true}

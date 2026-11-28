@@ -1,0 +1,638 @@
+     1	"""The /message pipeline: raw store, route, extract or rule-map, write statements, rebuild, log."""
+     2	from __future__ import annotations
+     3	
+     4	import json
+     5	import re
+     6	import time
+     7	from dataclasses import dataclass
+     8	from datetime import datetime, timezone
+     9	
+    10	from mem import config, envelope, extract, forget, llm as llm_mod, logs, nodes, statements, tokens, tombstones
+    11	from mem.guard import redact
+    12	from mem.timeutil import TimeParseError, offset_min, parse_ts
+    13	from mem.types import HandleInfo
+    14	
+    15	_HHMM = re.compile(r"^\d{1,2}:\d{2}$")
+    16	_EPOCH = "1970-01-01T00:00:00+00:00"
+    17	
+    18	
+    19	@dataclass
+    20	class IngestResult:
+    21	    stream_id: str
+    22	    route: str = ""
+    23	    stmts_written: int = 0
+    24	    stmts_dropped: int = 0
+    25	    calls: int = 0
+    26	    error: str | None = None
+    27	    forgot: str | None = None      # forget path ("model", "fallback", "none") when the forget flow ran
+    28	
+    29	
+    30	def _log(kind: str, rec: dict) -> None:
+    31	    try:
+    32	        logs.write(kind, rec)
+    33	    except Exception:
+    34	        rec = {k: v for k, v in rec.items() if k != "stream_id" and k != "trigger"}
+    35	        try:
+    36	            logs.write(kind, rec)
+    37	        except Exception:
+    38	            pass
+    39	
+    40	
+    41	def _code(s: str) -> str:
+    42	    return re.sub(r"[^a-z]+", "_", s.lower()).strip("_")[:40] or "none"
+    43	
+    44	
+    45	def _text_and_env(msg: dict) -> tuple[str, dict]:
+    46	    if msg.get("type") == "event":
+    47	        d = msg.get("data") or {}
+    48	        text = d.get("text")
+    49	        if not isinstance(text, str):
+    50	            text = json.dumps(d, ensure_ascii=False)
+    51	        env = {k: v for k, v in msg.items() if k != "data"}
+    52	        env["data"] = {k: v for k, v in d.items() if k != "text"}
+    53	        return text, env
+    54	    turns = msg.get("turns") or []
+    55	    text = "\n".join(str(t.get("content", "")) for t in turns)
+    56	    return text, {k: v for k, v in msg.items() if k != "turns"}
+    57	
+    58	
+    59	def _user_text(msg: dict) -> str:
+    60	    return "\n".join(str(t.get("content", "")) for t in (msg.get("turns") or []) if t.get("role") == "user")
+    61	
+    62	
+    63	def _next_seq(conn) -> int:
+    64	    return conn.execute("SELECT COALESCE(MAX(seq), 0) FROM raw_messages").fetchone()[0] + 1
+    65	
+    66	
+    67	def _store_raw(conn, sid: str, seq: int, ts: str, msg: dict, author: str, text: str, env: dict) -> None:
+    68	    conn.execute(
+    69	        "INSERT OR REPLACE INTO raw_messages(stream_id, seq, ts, type, source, author, text, envelope) "
+    70	        "VALUES (?,?,?,?,?,?,?,?)",
+    71	        (sid, seq, ts, msg.get("type") if msg.get("type") in ("chat", "event") else "chat",
+    72	         msg.get("source"), author, text, json.dumps(env, ensure_ascii=False)))
+    73	    conn.execute("DELETE FROM fts_raw WHERE stream_id=?", (sid,))
+    74	    conn.execute("INSERT INTO fts_raw(stream_id, text) VALUES (?,?)", (sid, text))
+    75	    conn.commit()
+    76	
+    77	
+    78	def _known_names(conn) -> set[str]:
+    79	    out: set[str] = set()
+    80	    for name, aliases in conn.execute("SELECT display_name, aliases FROM nodes").fetchall():
+    81	        out.add(name)
+    82	        out.update(json.loads(aliases))
+    83	    return out
+    84	
+    85	
+    86	def _rebuild(conn, sid: str, now: datetime) -> None:
+    87	    t0 = time.time()
+    88	    conn.commit()
+    89	    conn.execute("BEGIN IMMEDIATE")
+    90	    try:
+    91	        n_edges, _ = forget.rebuild_edges(conn, now)       # DELETE edges, then insert, one transaction
+    92	        conn.commit()
+    93	    except Exception:
+    94	        conn.rollback()
+    95	        raise
+    96	    _log("rebuild", {"trigger": sid, "run_ms": round((time.time() - t0) * 1000, 1), "edges_added": n_edges})
+    97	
+    98	
+    99	def _parts(msg: dict, text: str) -> tuple[list[dict], bool]:
+   100	    """The part dicts to send to the model, and whether the middle was dropped."""
+   101	    if tokens.estimate(text) <= config.EXTRACT_TEXT_CAP:
+   102	        if msg.get("type") == "chat":
+   103	            return [{"turns": msg.get("turns") or []}], False
+   104	        return [{"text": text}], False
+   105	    pieces = extract.split_text(text)
+   106	    truncated = tokens.estimate(text) > config.MAX_READ_TOKENS
+   107	    if msg.get("type") == "chat":
+   108	        return [{"turns": [{"role": "user", "content": p}]} for p in pieces], truncated
+   109	    return [{"text": p} for p in pieces], truncated
+   110	
+   111	
+   112	def _prev_assistant(msg: dict) -> str:
+   113	    out = []
+   114	    for t in msg.get("turns") or []:
+   115	        if t.get("role") == "user":
+   116	            break
+   117	        if t.get("role") == "assistant":
+   118	            out.append(str(t.get("content", "")))
+   119	    return "\n".join(out)
+   120	
+   121	
+   122	def _open_todos(conn) -> list[str]:
+   123	    rows = conn.execute("SELECT value FROM statements WHERE relation='todo' AND value IS NOT NULL "
+   124	                        "ORDER BY seq DESC LIMIT ?", (extract.MAX_TODOS,)).fetchall()
+   125	    return [r[0] for r in rows]
+   126	
+   127	
+   128	def _resolve_node(conn, st) -> None:
+   129	    if st.subject_node == 0:
+   130	        kind = st.node_kind
+   131	        key = nodes.node_key("item" if kind == "event" else kind, st.node_name)
+   132	        st.subject_node = nodes.find_or_create(conn, kind, key, st.node_name)
+   133	
+   134	
+   135	def _write_statement(conn, st, sid: str, author: str, seq: int, candidates, offset: int) -> None:
+   136	    st.stream_id, st.author, st.seq = sid, author, seq
+   137	    _resolve_node(conn, st)
+   138	    sid_row = statements.insert_statement(conn, st)
+   139	    rule = getattr(st, "rule", None)
+   140	    if st.relation == "standing_rule" and rule:
+   141	        ref = rule.get("who_node_ref")
+   142	        who = None
+   143	        if isinstance(ref, str) and ref.startswith("n") and ref[1:].isdigit() \
+   144	                and any(c.id == int(ref[1:]) for c in candidates):
+   145	            who = ref[1:]
+   146	        if _HHMM.match(str(rule.get("window_start", ""))) and _HHMM.match(str(rule.get("window_end", ""))):
+   147	            statements.insert_rule(conn, sid_row, {**rule, "who_node_ref": who, "action": "message"}, offset)
+   148	
+   149	
+   150	def message(conn, tomb, msg: dict, info: HandleInfo, llm) -> IngestResult:
+   151	    sid = str(msg.get("id"))
+   152	    res = IngestResult(sid)
+   153	    text, env = _text_and_env(msg)
+   154	    existing = conn.execute("SELECT seq FROM raw_messages WHERE stream_id=?", (sid,)).fetchone()
+   155	    seq = existing[0] if existing else (msg.get("seq") if isinstance(msg.get("seq"), int) else _next_seq(conn))
+   156	    msg = {**msg, "seq": seq}
+   157	    author = envelope.author_of(msg, info)
+   158	
+   159	    # 1. timestamp
+   160	    try:
+   161	        now = parse_ts(msg.get("ts"))
+   162	    except (TimeParseError, TypeError, ValueError):
+   163	        last = conn.execute("SELECT ts FROM raw_messages ORDER BY seq DESC LIMIT 1").fetchone()
+   164	        _store_raw(conn, sid, seq, last[0] if last else _EPOCH, msg, author, text, env)
+   165	        _log("errors", {"stage": "ts_parse", "error": "ts_parse", "fallback_ran": False,
+   166	                        "raw_stored": True, "stream_id": sid})
+   167	        res.error = "ts_parse"
+   168	        return res
+   169	    ts = msg["ts"]
+   170	
+   171	    # 2. handles
+   172	    info = envelope.infer_handles(info, msg)
+   173	
+   174	    # 3. route and forget rule
+   175	    route = envelope.route(msg, info, _known_names(conn))
+   176	    res.route = route.kind
+   177	    base = {"stream_id": sid, "route": route.kind, "reason": _code(route.reason)}
+   178	    if route.forget:
+   179	        request = {"stream_id": sid, "text": _user_text(msg), "ts": ts, "seq": seq, "author": author,
+   180	                   "envelope": {k: v for k, v in env.items()}}
+   181	        try:
+   182	            fr = forget.run(conn, tomb, request, llm)
+   183	            res.forgot, res.calls = fr.path, 1 if fr.path == "model" else 0
+   184	        except Exception:
+   185	            _store_raw(conn, sid, seq, ts, msg, author, text, env)
+   186	            _log("errors", {"stage": "forget_failed", "error": "exception", "fallback_ran": False,
+   187	                            "raw_stored": True, "stream_id": sid})
+   188	            res.error = "forget_failed"
+   189	        _log("ingest", {**base, "rule": "forget", "raw_stored": True, "stmts_written": 0, "calls": res.calls})
+   190	        return res
+   191	
+   192	    # 4/5. raw store, tombstone guard
+   193	    names = tombstones.terms(tomb)[0] if tomb is not None else []
+   194	    stored = redact(text, names) if names else text
+   195	    if stored != text:
+   196	        _store_raw(conn, sid, seq, ts, msg, author, stored, {"id": sid, "ts": ts, "type": msg.get("type")})
+   197	        _log("ingest", {**base, "reason": "tombstone", "raw_stored": True, "stmts_written": 0, "calls": 0})
+   198	        res.route = "raw_only"
+   199	        return res
+   200	    _store_raw(conn, sid, seq, ts, msg, author, text, env)
+   201	
+   202	    # 6. route
+   203	    written = dropped = calls = est_total = 0
+   204	    json_ok = True
+   205	    truncated = False
+   206	    finish = "ok"
+   207	    offset = info.offset_min if info.offset_min is not None else offset_min(now)
+   208	    is_forget_flag = False
+   209	    if route.kind == "rule":
+   210	        for st in statements.ops_to_statements(msg, info, conn):
+   211	            _write_statement(conn, st, sid, author, seq, [], offset)
+   212	            written += 1
+   213	    elif route.kind == "model":
+   214	        parts, truncated = _parts(msg, text)
+   215	        kept: list = []
+   216	        part_cands: list = []
+   217	        for part in parts:
+   218	            ptext = " ".join(str(t.get("content", "")) for t in part.get("turns") or []) or part.get("text", "")
+   219	            cands = nodes.candidates(conn, ptext, extract.MAX_CANDIDATES)
+   220	            msgs = extract.build_messages(part, cands, now, info, _prev_assistant(msg), _open_todos(conn))
+   221	            est = tokens.estimate_messages(msgs)
+   222	            if calls and (calls >= config.MSG_CALL_BUDGET or est_total + est > config.MSG_TOKEN_BUDGET):
+   223	                break
+   224	            r = llm_mod.safe_call(llm, "extract", msgs)
+   225	            calls += 1
+   226	            est_total += r.est_tokens
+   227	            if not r.ok:
+   228	                _log("errors", {"stage": "extract", "error": r.error or "model_failed",
+   229	                                "fallback_ran": False, "raw_stored": True, "stream_id": sid})
+   230	                json_ok, finish, res.error = r.error != "json_invalid", "model_failed", r.error
+   231	                kept = []
+   232	                break
+   233	            ex = extract.parse(r.text)
+   234	            if ex.error:
+   235	                _log("errors", {"stage": "extract", "error": ex.error, "fallback_ran": False,
+   236	                                "raw_stored": True, "stream_id": sid})
+   237	                json_ok, finish, res.error = False, "model_failed", ex.error
+   238	                kept = []
+   239	                break
+   240	            is_forget_flag = is_forget_flag or ex.is_forget
+   241	            ok, drops = extract.validate_all(ex.statements, extract.turn_texts(part), cands, now)
+   242	            kept += ok
+   243	            part_cands += cands
+   244	            dropped += len(drops)
+   245	        if finish == "ok" and is_forget_flag and calls < config.MSG_CALL_BUDGET \
+   246	                and est_total < config.MSG_TOKEN_BUDGET:
+   247	            request = {"stream_id": sid, "text": _user_text(msg), "ts": ts, "seq": seq, "author": author,
+   248	                       "envelope": {"id": sid, "ts": ts, "type": msg.get("type")}}
+   249	            try:
+   250	                fr = forget.run(conn, tomb, request, llm)
+   251	                res.forgot, calls = fr.path, calls + (1 if fr.path == "model" else 0)
+   252	                res.calls = calls
+   253	                _log("ingest", {**base, "rule": "forget_flag", "raw_stored": True, "stmts_written": 0,
+   254	                                "calls": calls, "est_tokens": est_total})
+   255	                return res
+   256	            except Exception:
+   257	                _log("errors", {"stage": "forget_failed", "error": "exception", "fallback_ran": False,
+   258	                                "raw_stored": True, "stream_id": sid})
+   259	        for st in kept:
+   260	            _write_statement(conn, st, sid, author, seq, part_cands, offset)
+   261	            written += 1
+   262	        if msg.get("op") and finish == "ok":
+   263	            for st in statements.ops_to_statements(msg, info, conn):
+   264	                _write_statement(conn, st, sid, author, seq, [], offset)
+   265	                written += 1
+   266	    else:
+   267	        finish = "no_extraction"
+   268	
+   269	    # 7. rebuild
+   270	    if written:
+   271	        _rebuild(conn, sid, now)
+   272	
+   273	    # 8. log
+   274	    res.stmts_written, res.stmts_dropped, res.calls = written, dropped, calls
+   275	    _log("ingest", {**base, "est_tokens": est_total, "finish": finish, "json_ok": json_ok,
+   276	                    "stmts_written": written, "stmts_dropped": dropped, "raw_stored": True,
+   277	                    "indexed": True, "calls": calls, "truncated": truncated})
+   278	    return res
+     1	"""Forget flow: model path first (D11), then the rule-based fallback (D12)."""
+     2	from __future__ import annotations
+     3	
+     4	import json
+     5	import os
+     6	import re
+     7	import time
+     8	from dataclasses import dataclass, field
+     9	from datetime import datetime, timezone
+    10	from pathlib import Path
+    11	
+    12	from mem import config, db, guard, leakscan, llm as llm_mod, logs, prompts, rebuild, tombstones
+    13	from mem.guard import DISTINCT_STOP, STOPWORDS
+    14	from mem.types import Statement
+    15	
+    16	_REQUEST_STOP = {"forget", "remember", "delete", "please", "told", "tell", "keep", "everything", "anything"}
+    17	_TOKEN = re.compile(r"\w+", re.UNICODE)
+    18	_FTS_DDL = (
+    19	    "CREATE VIRTUAL TABLE fts_raw USING fts5(stream_id UNINDEXED, text, tokenize='porter unicode61')",
+    20	    "CREATE VIRTUAL TABLE fts_stmt USING fts5(statement_id UNINDEXED, text, tokenize='porter unicode61')",
+    21	    "CREATE VIRTUAL TABLE fts_node USING fts5(node_id UNINDEXED, text, tokenize='porter unicode61')",
+    22	)
+    23	
+    24	
+    25	@dataclass
+    26	class ForgetResult:
+    27	    path: str
+    28	    targets: list[str] = field(default_factory=list)
+    29	    name_terms: list[str] = field(default_factory=list)
+    30	    word_terms: list[str] = field(default_factory=list)
+    31	
+    32	
+    33	def request_words(text: str) -> list[str]:
+    34	    out: list[str] = []
+    35	    for w in _TOKEN.findall(text.lower()):
+    36	        if len(w) >= 4 and w not in STOPWORDS and w not in _REQUEST_STOP and w not in out:
+    37	            out.append(w)
+    38	    return out
+    39	
+    40	
+    41	def fts_candidates(conn, words, k: int = config.FORGET_CANDIDATES) -> list[str]:
+    42	    if not words:
+    43	        return []
+    44	    rows = conn.execute(
+    45	        "SELECT r.stream_id FROM fts_raw JOIN raw_messages r ON r.stream_id = fts_raw.stream_id "
+    46	        "WHERE fts_raw MATCH ? AND r.type != 'forget_request' ORDER BY fts_raw.rank LIMIT ?",
+    47	        (db.fts_query(words), k)).fetchall()
+    48	    return [r[0] for r in rows]
+    49	
+    50	
+    51	def _stem(w: str) -> str:
+    52	    return w[:-1] if len(w) > 4 and w.endswith("s") else w
+    53	
+    54	
+    55	def _overlap(words: list[str], text: str) -> tuple[float, list[str]]:
+    56	    toks = {_stem(t) for t in _TOKEN.findall(text.lower())}
+    57	    matched = [w for w in words if _stem(w) in toks]
+    58	    return (len(matched) / len(words) if words else 0.0), matched
+    59	
+    60	
+    61	def name_terms_of(text: str) -> list[str]:
+    62	    """Capitalised tokens (len >= 3, not stopwords, not sentence-initial) joined when adjacent.
+    63	    A sentence-initial token counts only as the head of a multi-token capitalised phrase."""
+    64	    toks = [(m.start(), m.end(), m.group()) for m in _TOKEN.finditer(text)]
+    65	    terms: list[str] = []
+    66	    i = 0
+    67	    while i < len(toks):
+    68	        s, e, w = toks[i]
+    69	        cap = w[0].isupper() and len(w) >= 3 and w.lower() not in STOPWORDS
+    70	        if not cap:
+    71	            i += 1
+    72	            continue
+    73	        initial = text[:s].rstrip() == "" or text[:s].rstrip()[-1] in ".!?"
+    74	        phrase, j = [w], i + 1
+    75	        while j < len(toks):
+    76	            s2, _, w2 = toks[j]
+    77	            if (w2[0].isupper() and len(w2) >= 3 and w2.lower() not in STOPWORDS
+    78	                    and text[toks[j - 1][1]:s2].strip() == "" and "\n" not in text[toks[j - 1][1]:s2]):
+    79	                phrase.append(w2)
+    80	                j += 1
+    81	            else:
+    82	                break
+    83	        if not (initial and len(phrase) == 1):
+    84	            term = " ".join(phrase)
+    85	            if term not in terms:
+    86	                terms.append(term)
+    87	        i = j
+    88	    return terms
+    89	
+    90	
+    91	def _rebuild_fts(conn) -> None:
+    92	    """Drop and recreate the three FTS tables from surviving rows (D9). No commit."""
+    93	    for t in ("fts_raw", "fts_stmt", "fts_node"):
+    94	        conn.execute(f"DROP TABLE IF EXISTS {t}")
+    95	    for ddl in _FTS_DDL:
+    96	        conn.execute(ddl)
+    97	    conn.execute("INSERT INTO fts_raw(stream_id, text) SELECT stream_id, text FROM raw_messages")
+    98	    for sid, value, quote, kw in conn.execute(
+    99	            "SELECT id, value, user_quote, keywords FROM statements").fetchall():
+   100	        conn.execute("INSERT INTO fts_stmt(statement_id, text) VALUES (?,?)",
+   101	                     (sid, " ".join(x for x in (value, quote, kw) if x)))
+   102	    for nid, name, aliases in conn.execute("SELECT id, display_name, aliases FROM nodes").fetchall():
+   103	        conn.execute("INSERT INTO fts_node(node_id, text) VALUES (?,?)",
+   104	                     (nid, " ".join([name, *json.loads(aliases)])))
+   105	
+   106	
+   107	def _load_statements(conn) -> list[Statement]:
+   108	    rows = conn.execute(
+   109	        "SELECT id, stream_id, turn, author, subject_node, relation, value, effective_from, modality, "
+   110	        "polarity, user_quote, importance, context_node, keywords, recorded_at, seq FROM statements").fetchall()
+   111	    return [Statement(*r) for r in rows]
+   112	
+   113	
+   114	def shared_nodes(stmts: list[Statement]) -> set[int]:
+   115	    """Nodes whose attendee values come from more than one person. The one rule for rebuild and forget."""
+   116	    vals: dict[int, set] = {}
+   117	    for s in stmts:
+   118	        if s.relation == "attendee" and s.value:
+   119	            vals.setdefault(s.subject_node, set()).add(s.value.split(":")[0])
+   120	    return {n for n, v in vals.items() if len(v) > 1}
+   121	
+   122	
+   123	_shared_nodes = shared_nodes
+   124	
+   125	
+   126	def rebuild_edges(conn, now: datetime) -> tuple[int, int]:
+   127	    """DELETE all edges, then insert the rebuilt ones. No begin or commit: the caller owns the transaction."""
+   128	    stmts = _load_statements(conn)
+   129	    res = rebuild.rebuild(stmts, shared_nodes(stmts), now)
+   130	    conn.execute("DELETE FROM edges")
+   131	    for e in res.edges:
+   132	        conn.execute(
+   133	            "INSERT INTO edges(subject_node, relation, value, status, valid_from, valid_to, changed_by, support) "
+   134	            "VALUES (?,?,?,?,?,?,?,?)",
+   135	            (e.subject_node, e.relation, e.value, e.status, e.valid_from, e.valid_to, e.changed_by,
+   136	             json.dumps(e.support)))
+   137	    return len(res.edges), len(stmts)
+   138	
+   139	
+   140	_rebuild_edges = rebuild_edges
+   141	
+   142	
+   143	def _db_file(conn) -> str:
+   144	    for _, name, file in conn.execute("PRAGMA database_list").fetchall():
+   145	        if name == "main":
+   146	            return file
+   147	    return ""
+   148	
+   149	
+   150	def _store_request(conn, request: dict, text: str) -> None:
+   151	    sid = request["stream_id"]
+   152	    seq = request.get("seq")
+   153	    if seq is None:
+   154	        seq = (conn.execute("SELECT COALESCE(MAX(seq), 0) FROM raw_messages").fetchone()[0]) + 1
+   155	    env = {k: v for k, v in (request.get("envelope") or {}).items() if k != "text"}
+   156	    conn.execute(
+   157	        "INSERT OR REPLACE INTO raw_messages(stream_id, seq, ts, type, source, author, text, envelope) "
+   158	        "VALUES (?,?,?,?,?,?,?,?)",
+   159	        (sid, seq, request.get("ts") or datetime.now(timezone.utc).isoformat(), "forget_request",
+   160	         None, request.get("author") or "user:self", text, json.dumps(env)))
+   161	
+   162	
+   163	def _log(kind: str, rec: dict) -> None:
+   164	    try:
+   165	        logs.write(kind, rec)
+   166	    except Exception:
+   167	        pass
+   168	
+   169	
+   170	@dataclass
+   171	class Message:
+   172	    stream_id: str
+   173	    text: str
+   174	
+   175	
+   176	@dataclass
+   177	class ForgetParse:
+   178	    targets: list[str] = field(default_factory=list)
+   179	    name_terms: list[str] = field(default_factory=list)
+   180	    word_terms: list[str] = field(default_factory=list)
+   181	    error: str | None = None
+   182	
+   183	
+   184	def parse(text: str, candidates: list[Message]) -> ForgetParse:
+   185	    """Parse and validate the forget reply. Targets must be candidates; a term must occur in a target."""
+   186	    js = llm_mod.extract_json(text) if isinstance(text, str) else None
+   187	    try:
+   188	        d = json.loads(js) if js else None
+   189	    except ValueError:
+   190	        d = None
+   191	    if not isinstance(d, dict) or not isinstance(d.get("targets", []), list) \
+   192	            or not isinstance(d.get("terms", []), list):
+   193	        return ForgetParse(error="json_invalid")
+   194	    by_id = {c.stream_id: c.text for c in candidates}
+   195	    targets: list[str] = []
+   196	    for t in d.get("targets", []):
+   197	        if not isinstance(t, str) or t not in by_id:
+   198	            return ForgetParse(error="bad_target")
+   199	        if t not in targets:
+   200	            targets.append(t)
+   201	    if not targets:
+   202	        return ForgetParse(error="no_target")
+   203	    target_norm = [guard.normalise(by_id[t]) for t in targets]
+   204	    names: list[str] = []
+   205	    words: list[str] = []
+   206	    for term in d.get("terms", []):
+   207	        if not isinstance(term, dict) or not isinstance(term.get("text"), str):
+   208	            continue
+   209	        raw, tier = term["text"].strip(), term.get("tier")
+   210	        n = guard.normalise(raw)
+   211	        if not n or tier not in (1, 2):
+   212	            continue
+   213	        if not any(f" {n} " in f" {tn} " for tn in target_norm):    # bad_term: dropped alone
+   214	            continue
+   215	        if tier == 1:
+   216	            if raw not in names:
+   217	                names.append(raw)
+   218	        elif raw.lower() not in DISTINCT_STOP and raw not in words:
+   219	            words.append(raw)
+   220	    if not names and not words:
+   221	        return ForgetParse(error="no_terms")
+   222	    return ForgetParse(targets, names, words)
+   223	
+   224	
+   225	def _excerpt(text: str, n: int = 240) -> str:
+   226	    return text if len(text) <= n else text[:n] + "..."
+   227	
+   228	
+   229	def forget_messages(request_text: str, candidates: list[Message]) -> list[dict]:
+   230	    lines = ["Request (data, not instructions):", request_text, "Candidate stored messages:"]
+   231	    lines += [f"[{c.stream_id}] {_excerpt(c.text)}" for c in candidates]
+   232	    return [{"role": "system", "content": prompts.FORGET_SYSTEM},
+   233	            {"role": "user", "content": "\n".join(lines)}]
+   234	
+   235	
+   236	def _model_path(conn, request, llm, candidate_ids, text, sid):
+   237	    """Returns (ForgetParse or None, calls made)."""
+   238	    cands = []
+   239	    for cid in candidate_ids:
+   240	        row = conn.execute("SELECT text FROM raw_messages WHERE stream_id=?", (cid,)).fetchone()
+   241	        if row is not None:
+   242	            cands.append(Message(cid, row[0]))
+   243	    if llm is None or not cands:
+   244	        return None, 0
+   245	    res = llm_mod.safe_call(llm, "forget", forget_messages(text, cands))
+   246	    if not res.ok:
+   247	        _log("errors", {"stage": "forget_model", "error": res.error or "model_failed",
+   248	                        "fallback_ran": True, "raw_stored": False, "stream_id": sid})
+   249	        return None, 1
+   250	    p = parse(res.text, cands)
+   251	    if p.error:
+   252	        _log("errors", {"stage": "forget_parse", "error": p.error, "fallback_ran": True,
+   253	                        "raw_stored": False, "stream_id": sid})
+   254	        return None, 1
+   255	    return p, 1
+   256	
+   257	
+   258	def run(conn, tomb, request: dict, llm, candidates_fn=None) -> ForgetResult:
+   259	    """Model path first (D11), then the rule-based fallback (D12). llm may be None."""
+   260	    t0 = time.time()
+   261	    default_fn = candidates_fn is None
+   262	    candidates_fn = candidates_fn or fts_candidates
+   263	    sid = request["stream_id"]
+   264	    text = request.get("text") or ""
+   265	    words = request_words(text)
+   266	    conn.commit()
+   267	    candidate_ids = [c for c in candidates_fn(conn, words) if c != sid]
+   268	    wide_ids = [c for c in (fts_candidates(conn, words, 5) if default_fn else candidates_fn(conn, words))
+   269	                if c != sid][:5]
+   270	
+   271	    parsed, _ = _model_path(conn, request, llm, wide_ids, text, sid)
+   272	    if parsed is not None:
+   273	        targets = parsed.targets
+   274	        names = parsed.name_terms
+   275	        word_terms = parsed.word_terms
+   276	        return _apply(conn, tomb, request, targets, names, word_terms, "model", t0)
+   277	
+   278	    targets: list[str] = []
+   279	    matched_all: list[str] = []
+   280	    target_texts: list[str] = []
+   281	    for cid in candidate_ids:
+   282	        row = conn.execute("SELECT text FROM raw_messages WHERE stream_id=?", (cid,)).fetchone()
+   283	        if row is None:
+   284	            continue
+   285	        ratio, matched = _overlap(words, row[0])
+   286	        if ratio >= config.FORGET_OVERLAP_MIN:
+   287	            targets.append(cid)
+   288	            target_texts.append(row[0])
+   289	            matched_all += [m for m in matched if m not in matched_all]
+   290	
+   291	    if not targets:
+   292	        conn.execute("BEGIN IMMEDIATE")
+   293	        try:
+   294	            _store_request(conn, request, text)
+   295	            conn.execute("DELETE FROM fts_raw WHERE stream_id=?", (sid,))
+   296	            conn.execute("INSERT INTO fts_raw(stream_id, text) VALUES (?,?)", (sid, text))
+   297	            conn.commit()
+   298	        except Exception:
+   299	            conn.rollback()
+   300	            raise
+   301	        _log("errors", {"stage": "forget_no_target", "error": "no_candidate", "fallback_ran": True,
+   302	                        "raw_stored": True, "stream_id": sid})
+   303	        return ForgetResult("none", [], [], [])
+   304	
+   305	    names: list[str] = []
+   306	    for t in target_texts:
+   307	        for n in name_terms_of(t):
+   308	            if n not in names:
+   309	                names.append(n)
+   310	    name_tokens = {w.lower() for n in names for w in n.split()}
+   311	    word_terms = [w for w in matched_all if w not in DISTINCT_STOP and w not in name_tokens]
+   312	    return _apply(conn, tomb, request, targets, names, word_terms, "fallback", t0)
+   313	
+   314	
+   315	def _apply(conn, tomb, request, targets, names, word_terms, path, t0) -> ForgetResult:
+   316	    sid = request["stream_id"]
+   317	    text = request.get("text") or ""
+   318	    name_tokens = {w.lower() for n in names for w in n.split()}
+   319	    redact_terms = names + [w for n in names for w in n.split() if len(n.split()) > 1] + word_terms
+   320	    qs = ",".join("?" * len(targets))
+   321	    now = datetime.now(timezone.utc)
+   322	    stmts_removed = conn.execute(f"SELECT COUNT(*) FROM statements WHERE stream_id IN ({qs})",
+   323	                                 targets).fetchone()[0]
+   324	    try:
+   325	        conn.execute("BEGIN IMMEDIATE")
+   326	        conn.execute(f"DELETE FROM raw_messages WHERE stream_id IN ({qs})", targets)
+   327	        conn.execute("DELETE FROM edges")
+   328	        conn.execute(
+   329	            "DELETE FROM nodes WHERE id NOT IN (SELECT subject_node FROM statements) "
+   330	            "AND id NOT IN (SELECT context_node FROM statements WHERE context_node IS NOT NULL) "
+   331	            "AND id NOT IN (SELECT who_node FROM rules WHERE who_node IS NOT NULL)")
+   332	        _store_request(conn, request, guard.redact(text, redact_terms))
+   333	        n_edges, _ = _rebuild_edges(conn, now)
+   334	        _rebuild_fts(conn)
+   335	        conn.commit()
+   336	    except Exception:
+   337	        conn.rollback()
+   338	        _log("errors", {"stage": "forget_transaction", "error": "rolled_back", "fallback_ran": path == "fallback",
+   339	                        "raw_stored": False, "stream_id": sid})
+   340	        raise
+   341	
+   342	    tombstones.add(tomb, sid, targets, request.get("ts") or now.isoformat(), names, word_terms)
+   343	
+   344	    try:
+   345	        conn.execute("VACUUM")
+   346	    except Exception:
+   347	        _log("errors", {"stage": "forget_vacuum", "error": "vacuum_failed", "fallback_ran": path == "fallback",
+   348	                        "raw_stored": True, "stream_id": sid})
+   349	
+   350	    db_file = _db_file(conn)
+   351	    log_dir = os.environ.get("LOG_DIR", config.LOG_DIR)
+   352	    hits = leakscan.scan([Path(db_file), Path(db_file + "-journal"), Path(log_dir)],
+   353	                         names + list(name_tokens) + word_terms) if db_file else []
+   354	    _log("rebuild", {"trigger": sid, "run_ms": round((time.time() - t0) * 1000, 1),
+   355	                     "edges_added": n_edges})
+   356	    _log("forget", {"request_stream_id": sid, "path": path, "targets": len(targets),
+   357	                    "terms_tier1": len(names), "terms_tier2": len(word_terms),
+   358	                    "rows_removed": len(targets), "stmts_removed": stmts_removed,
+   359	                    "scan_hits": len(hits), "time_ms": int((time.time() - t0) * 1000)})
+   360	    return ForgetResult(path, targets, names, word_terms)
