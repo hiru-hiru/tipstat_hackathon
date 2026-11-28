@@ -17,6 +17,7 @@ import threading
 import urllib.request
 
 from mem import config, db, logs
+from mem.types import HandleInfo
 
 BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
 API_KEY = os.environ.get("OPENAI_API_KEY", "")
@@ -66,6 +67,7 @@ class MemorySystem:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._conn = db.open(config.DB_PATH)
+        self._info = HandleInfo(None, None, None)
 
     def reset(self) -> None:
         """Wipe everything. Called once before a run starts."""
@@ -75,6 +77,30 @@ class MemorySystem:
             self._conn = db.open(config.DB_PATH)
 
     def add_message(self, message: dict) -> None:
+        """Run the ingest pipeline (raw store, rules, one model call at most). Never raises.
+
+        Handle and offset knowledge persists across messages in self._info; if the
+        pipeline itself fails, the raw message is still stored (fallback below).
+        """
+        try:
+            from mem import envelope, ingest, llm as mem_llm, timeutil, tombstones
+            with self._lock:
+                try:
+                    self._info = envelope.infer_handles(self._info, message)
+                    self._info = HandleInfo(self._info.user_handle, self._info.user_email,
+                                            timeutil.offset_min(timeutil.parse_ts(message.get("ts"))))
+                except Exception:
+                    pass
+                tomb = tombstones.open(config.TOMBSTONE_PATH)
+                try:
+                    ingest.message(self._conn, tomb, message, self._info, mem_llm)
+                finally:
+                    tomb.close()
+            return
+        except Exception:
+            self._store_raw_fallback(message)
+
+    def _store_raw_fallback(self, message: dict) -> None:
         """Store the raw message and index it. Never raises."""
         try:
             author, source, text, env = _text_of(message)
@@ -97,6 +123,26 @@ class MemorySystem:
                 pass
 
     def answer(self, question: str) -> dict:
+        """Recall from memory; on any internal error fall back to raw-text hits."""
+        try:
+            from datetime import datetime, timezone
+
+            from mem import llm as mem_llm, recall, timeutil, tombstones
+            with self._lock:
+                row = self._conn.execute("SELECT MAX(ts) FROM raw_messages").fetchone()
+                try:
+                    now = timeutil.parse_ts(row[0])
+                except Exception:
+                    now = datetime.now(timezone.utc)
+                tomb = tombstones.open(config.TOMBSTONE_PATH)
+                try:
+                    return recall.answer(self._conn, tomb, mem_llm, question, now)
+                finally:
+                    tomb.close()
+        except Exception:
+            return self._fallback_answer(question)
+
+    def _fallback_answer(self, question: str) -> dict:
         """Model-free fallback: top raw-text hits as evidence, honest abstention."""
         words = re.findall(r"\w+", question or "")
         evidence = []
@@ -113,5 +159,20 @@ class MemorySystem:
         return {"answer": ABSTAIN, "evidence": evidence, "trace": []}
 
     def act(self, request: str, world: dict) -> dict:
-        """Stub until a later task."""
-        return {"reply": "", "trace": []}
+        """Plan, check, execute and reply through mem.act (Task 12)."""
+        from datetime import datetime
+
+        from mem import act, llm as llm_mod, timeutil, tombstones
+        from mem.types import HandleInfo
+        with self._lock:
+            row = self._conn.execute("SELECT ts FROM raw_messages ORDER BY seq DESC LIMIT 1").fetchone()
+            try:
+                now = timeutil.parse_ts(row[0])
+            except Exception:
+                now = datetime.now().astimezone()
+            tomb = tombstones.open(config.TOMBSTONE_PATH)
+            try:
+                return act.run(self._conn, tomb, llm_mod, request, now,
+                               HandleInfo(None, None, timeutil.offset_min(now)), world)
+            finally:
+                tomb.close()
