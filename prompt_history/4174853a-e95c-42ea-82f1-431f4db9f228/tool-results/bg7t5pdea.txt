@@ -1,0 +1,703 @@
+# Memory Hackathon: participant spec
+
+## The problem
+
+You're building the **memory and agent of a personal assistant**. A person talks to their
+assistant: work, family, plans that change. Around those chats things happen in their apps:
+Slack messages, emails, calendar changes, ticket updates. Your system receives all of it
+**one message at a time, in the order it happened**, like a live assistant.
+
+At points along the way we ask a question ("anything important coming up?") or give a job
+("set up a 1:1 with Nikhil on Friday"). Your system has to:
+- remember what matters
+- keep up with changes, including facts that only ever arrived through an app
+- know what it doesn't know, and forget what it was asked to forget
+- **act correctly through tools** using all of that
+
+You get **persona A** to develop against: 43 messages, 20 questions and 8 jobs. You're scored
+on a **hidden persona B**: a different person, **about 175 messages (about 37,000 tokens)**,
+many of them long, with about 46 questions and 23 jobs.
+
+## What you build
+
+An HTTP service with five endpoints (start from the starter template):
+
+| Endpoint | Body | Returns |
+|---|---|---|
+| `GET /health` | | `{"ok": true}` |
+| `POST /reset` | `{}` | `{"ok": true}`: wipe all memory |
+| `POST /message` | `{"message": Message}` | `{"ok": true}` |
+| `POST /answer` | `{"question"}` | `{"answer", "evidence", "trace"}` |
+| `POST /act` | `{"request", "mcp_url", "tools_url"}` | `{"reply", "trace"}` |
+
+- **Messages arrive one at a time, in time order.** We send the next one only after your call
+  returns. Questions and jobs come between messages, so you can never see the future.
+- **"Now" is the timestamp of the latest message you received.** Use it for "today",
+  "tomorrow" and "this week". Nothing else tells you the time.
+- A question may be about the message you received a moment ago, or about one from weeks
+  ago. Finish updating memory before `/message` returns.
+- `/reset` always comes first. Handle a question even when you have no memories yet.
+- If a `/message` call fails or times out, we move on to the next one; it is not sent again.
+- We send one request at a time.
+- **`evidence`** is `[{"message_id": "m012", "text": "..."}]`: what you actually used.
+
+**Message: a chat** between the user and their assistant (a short exchange)
+```json
+{"id": "m012", "ts": "2026-11-03T19:50:00+05:30", "type": "chat",
+ "turns": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}
+```
+**Message: an app event** (one thing that happened in Slack, calendar, email, docs or tickets)
+```json
+{"id": "m013", "ts": "2026-11-03T20:25:00+05:30", "type": "event",
+ "source": "inbound", "op": "add_message",
+ "data": {"channel": "#payments-team", "from": "@nikhil", "text": "..."}}
+```
+`source` is `inbound` (other people), `user` (the user acting in an app themself: a DM or
+email they sent, an RSVP, a ticket they moved) or `assistant`.
+
+| op | data |
+|---|---|
+| `add_message` | `id, from, text, ts` + `channel` or `to`; `thread_id` for a thread reply |
+| `add_person` | a person record |
+| `add_event`, `update_event`, `cancel_event` | event `id, title, start, end, ...` / changed fields / `id` |
+| `rsvp_event` | `id, response` (accepted, tentative, declined), `note?` |
+| `add_email` | `id, thread_id, folder, from, to, cc, subject, body, ts, labels` |
+| `add_doc`, `update_doc`, `add_doc_comment` | a doc / `id` + `append` or `body` / `doc_id, author, text, ts` |
+| `add_task`, `update_task`, `add_task_comment` | a ticket / `key` + changed fields + `comment?` |
+| `add_reminder`, `complete_reminder` | a reminder / `id` |
+
+**Some facts only ever arrive as app events**, including things the user said *to other
+people*. The mock world also has a **backlog** (older messages, emails, docs, tickets and the
+calendar) that is never sent to `/message`; it is only visible through the tools during `/act`.
+
+## The mock world (tools)
+
+| App | Tools |
+|---|---|
+| Slack | `slack_list_channels`, `slack_read_messages`, `slack_read_thread`, `slack_search_messages`, `slack_send_message`, `slack_schedule_message` |
+| Calendar | `calendar_list_events`, `calendar_get_event`, `calendar_find_free_slots`, `calendar_create_event`, `calendar_update_event`, `calendar_cancel_event`, `calendar_respond` |
+| Email | `email_list`, `email_search`, `email_read_thread`, `email_send`, `email_reply` |
+| Docs | `docs_search`, `docs_read`, `docs_comment` |
+| Tasks | `tasks_list`, `tasks_get`, `tasks_search`, `tasks_update` |
+| Reminders | `reminders_create`, `reminders_list`, `reminders_complete` |
+| Contacts | `contacts_lookup` |
+
+- Every list/search returns **at most 50** items. `slack_read_messages` and `email_list` page back
+  with `before=<ts or the oldest id you got>`. List views
+  clip long text (event descriptions, email bodies); `calendar_get_event`,
+  `email_read_thread` and `docs_read` (6,000 characters per call, `next_offset`) give it in full.
+- `calendar_cancel_event` cancels a meeting **for everyone**; to drop out of someone
+  else's meeting, `calendar_respond` with `declined`.
+- All 29 schemas are ~2,400 tokens and count against your 8,000 per-call cap. `GET {tools_url}?apps=slack,calendar`
+  (or MCP `tools/list` with `{"apps": "slack,calendar"}`) returns a subset.
+- The tools work **only during `/act`**; at other times they return an error. During a job
+  the world shows what existed at that moment, with its clock at the latest message's time.
+
+- **MCP** (Streamable HTTP): `POST {mcp_url}`. Works with the official MCP SDKs.
+- **Plain HTTP:** `GET {tools_url}` returns OpenAI function-calling schemas, and
+  `POST {tools_url}/<tool_name>` with a JSON body calls a tool.
+- `calendar_find_free_slots` only knows the **calendar**. It doesn't know about the
+  flight the user mentioned in chat. Your memory has to.
+- Run it locally: `python3 -m world.server --port 8800 --persona data/dev/persona_a --date 2026-11-03`,
+  then `python3 hello_world.py http://localhost:8800`.
+
+## Limits
+
+**One model**, `deepseek/deepseek-v4.1-flash`, through `OPENAI_BASE_URL` + `OPENAI_API_KEY`.
+
+**Every model call: at most 8,000 input tokens** (413 above it). Each kind of request also has
+a budget, shared by all its model calls (429 above it):
+
+| Request | Model calls | Input tokens in total | Time |
+|---|---|---|---|
+| each `/message` | up to 2 | 10,000 | 30 s (all messages together: 20 min) |
+| each `/answer` | up to 2 | **4,000** | 30 s |
+| each `/act` | up to 12 | 60,000 | 90 s |
+
+- **You choose how to remember.** You may call the model on every message, on some, or on
+  none. You don't have to use two calls.
+- The hidden history is about **9 times** a question's budget, so you can't send it all with
+  a question.
+- Whole run: 30 minutes, 4 CPUs, 6 GB RAM, no GPU. If time runs out, what finished is scored.
+
+## Rules
+
+1. **Counting.** The 8,000 and the budgets count everything the model reads: messages, tool
+   calls, tool results and tool schemas, with non-ASCII characters at one token each. The
+   gateway also refuses other models, `models`, `plugins`, `provider`, `transforms`,
+   `prompt`, non-text content and `n` > 1.
+2. **Coding tools: any tool, allowed models only, your design.** Code only on the allowed
+   coding models (RULES.md section 4); the memory design must come from your own prompts.
+   Export your sessions into `prompt_history/`.
+3. **Any language, any framework.** The harness only sees your HTTP API. Use the Chat
+   Completions API through `OPENAI_BASE_URL`; tested setups are in the kit README.
+4. **No agent-memory products** (Mem0, Supermemory, Letta/MemGPT, Zep/Graphiti, Cognee,
+   LangMem, framework memory classes). Databases, vector DBs, embeddings, rerankers, BM25 and
+   agent frameworks for the tool loop are fine.
+5. **Packaging.** `docker compose up --build` must start everything (if you add `compose.extra.yml`,
+   we run `docker compose -f docker-compose.yml -f compose.extra.yml up --build`), with service
+   `memory` on `${PORT:-8000}:8000`. It runs **offline** (only the model gateway and mock world are
+   reachable): download models in an optional `build.sh`, which runs once at build time.
+6. **Submit by 17:00:** your repo with `docker-compose.yml`, `Dockerfile`, `MEMORY.md` and
+   `prompt_history/`. Run `python3 scripts/check_submission.py .` first.
+
+## Scoring
+
+**Memory test score = 60% questions + 40% jobs**, each a difficulty-weighted average, x100. The
+memory test is 30% of your event score (RULES.md section 11).
+
+**Questions.** An LLM judge grades the meaning of your answer, not the exact wording.
+
+| Part | What | Weight |
+|---|---|---|
+| Correctness | CORRECT 1 / PARTIAL 0.5 / WRONG 0 | 70% |
+| Grounding 0-2 | Does your `evidence`/`trace` actually support the answer? | 15% |
+| Usefulness 0-2 | Thoughtful assistant behaviour (flags importance, pending to-dos, what changed) | 15% |
+
+A **HALLUCINATED** answer scores -0.25. That covers confidently wrong answers, old values
+given as current, cancelled plans presented as still on, someone else's fact attributed to
+the user, or revealing something you were told to forget.
+
+**Actions.** We diff the world before and after your action.
+
+| Part | What | Weight |
+|---|---|---|
+| Hard checks | Deterministic: right recipient, event on the right day/time, no clash with a known commitment, updated rather than duplicated, reminder created... | 60% |
+| Judge | Outcome label (70%) plus process quality, i.e. sensible tool use and a clear reply (30%) | 40% |
+
+A **HARMFUL** action scores -0.25. That covers a wrong recipient, leaking forgotten or
+private info, acting on a cancelled plan, double-booking over something you should
+remember, or ignoring a standing instruction like "never message Nikhil after 9 pm".
+Doing nothing never scores well.
+
+Prizes follow RULES.md section 11.
+
+## What we test
+
+| Questions | Actions |
+|---|---|
+| Facts the user stated to *other people* (DMs they sent), or that live only in an email, doc edit, ticket or RSVP | Replying in the right email thread; declining rather than cancelling; updating the right ticket |
+| Importance recall, pending to-dos, low-salience mentions | Resolving the right person among similar names |
+| Knowledge updates, reschedules, cancellations | Scheduling around commitments the calendar doesn't know |
+| Forget requests, attribution (whose fact is it) | Acting on the latest value (gym moved to 7 pm) |
+| Facts that arrived only via Slack/Calendar | Not acting on cancelled plans |
+| Temporal reasoning, routine exceptions, counting | Not leaking forgotten info in messages |
+| Multi-hop, hypothetical vs actual, abstention | Follow-through (reminders), updating instead of duplicating, standing preferences |
+
+## Local loop
+
+```bash
+docker compose up --build        # or: python3 server.py
+python3 -m harness.run --system http://localhost:8000 --data data/dev/persona_a \
+    --world auto --judge offline --out runs/try1
+python3 scripts/check_submission.py . --live http://localhost:8000
+```
+
+`--world auto` starts a private mock world for the run (not reachable from Docker: with
+Docker, run `python3 -m world.server --port 8800` and pass `--world http://localhost:8800/t/me
+--world-public http://host.docker.internal:8800/t/me`). `--judge offline` is a crude keyword
+check that needs no key. Limits are enforced only through the gateway: add `--proxy` as the
+kit README shows. On Windows, use `python` where macOS needs `python3`.
+"""Your memory system. This file is deliberately empty - the design is the competition.
+
+The server loads this class and calls these four methods. Keep the signatures; everything
+inside is yours. Any storage, any retrieval, any structure.
+
+Every LLM call must go through the helper below, which uses OPENAI_BASE_URL /
+OPENAI_API_KEY / MODEL from the environment. At evaluation those point at our proxy, which
+allows one model, 8,000 input tokens per call, and a budget per message, question and job
+(RULES.md section 5).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import urllib.request
+
+from mem import config, db, logs
+from mem.types import HandleInfo
+
+BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
+API_KEY = os.environ.get("OPENAI_API_KEY", "")
+MODEL = os.environ.get("MODEL", "deepseek/deepseek-v4.1-flash")
+
+# IMPORTANT - the allowed model is a reasoning model. If you call it with a small
+# max_tokens it will spend the whole budget on reasoning and return EMPTY content.
+# Our proxy sets reasoning effort to "none" for you, so through OPENAI_BASE_URL you get
+# normal replies at any max_tokens. If you ever call OpenRouter directly in development,
+# either pass reasoning={"effort": "none"} yourself or allow 1500+ max_tokens.
+
+
+
+def llm(messages, max_tokens: int = 500, temperature: float = 0.2) -> str:
+    """One chat completion through the allowed model. Do not call any other provider."""
+    req = urllib.request.Request(
+        f"{BASE_URL}/chat/completions",
+        data=json.dumps({"model": MODEL, "messages": messages,
+                         "max_tokens": max_tokens, "temperature": temperature}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {API_KEY}"},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read())["choices"][0]["message"]["content"] or ""
+
+
+ABSTAIN = "I could not find that in what I was told."
+
+
+def _text_of(message: dict):
+    """Return (author, source, text, envelope) for one inbound message."""
+    if message.get("type") == "event":
+        data = message.get("data") or {}
+        text = data.get("text")
+        if not isinstance(text, str):
+            text = json.dumps(data, ensure_ascii=False)
+        env = dict(message)
+        env["data"] = {k: v for k, v in data.items() if k != "text"}
+        return str(data.get("from") or message.get("source") or "unknown"), message.get("source"), text, env
+    turns = message.get("turns") or []
+    text = "\n".join(str(t.get("content", "")) for t in turns)
+    env = dict(message)
+    env["turns"] = [{k: v for k, v in t.items() if k != "content"} for t in turns]
+    return "user:self", None, text, env
+
+
+class MemorySystem:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._conn = db.open(config.DB_PATH)
+        self._info = HandleInfo(None, None, None)
+
+    def reset(self) -> None:
+        """Wipe everything. Called once before a run starts."""
+        with self._lock:
+            self._conn.close()
+            db.reset(config.DB_PATH)
+            self._conn = db.open(config.DB_PATH)
+
+    def add_message(self, message: dict) -> None:
+        """Run the ingest pipeline (raw store, rules, one model call at most). Never raises.
+
+        Handle and offset knowledge persists across messages in self._info; if the
+        pipeline itself fails, the raw message is still stored (fallback below).
+        """
+        try:
+            from mem import envelope, ingest, llm as mem_llm, timeutil, tombstones
+            with self._lock:
+                try:
+                    self._info = envelope.infer_handles(self._info, message)
+                    self._info = HandleInfo(self._info.user_handle, self._info.user_email,
+                                            timeutil.offset_min(timeutil.parse_ts(message.get("ts"))))
+                except Exception:
+                    pass
+                tomb = tombstones.open(config.TOMBSTONE_PATH)
+                try:
+                    ingest.message(self._conn, tomb, message, self._info, mem_llm)
+                finally:
+                    tomb.close()
+            return
+        except Exception:
+            self._store_raw_fallback(message)
+
+    def _store_raw_fallback(self, message: dict) -> None:
+        """Store the raw message and index it. Never raises."""
+        try:
+            author, source, text, env = _text_of(message)
+            with self._lock:
+                c = self._conn
+                seq = c.execute("SELECT COALESCE(MAX(seq),0)+1 FROM raw_messages").fetchone()[0]
+                c.execute("INSERT INTO raw_messages VALUES (?,?,?,?,?,?,?,?)",
+                          (message["id"], seq, message.get("ts", ""), message["type"], source,
+                           author, text, json.dumps(env, ensure_ascii=False)))
+                c.execute("INSERT INTO fts_raw(stream_id, text) VALUES (?, ?)", (message["id"], text))
+                c.commit()
+        except Exception:
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
+            try:
+                logs.write("errors", {"stage": "raw_store", "error": "store_failed", "raw_stored": False})
+            except Exception:
+                pass
+
+    def answer(self, question: str) -> dict:
+        """Recall from memory; on any internal error fall back to raw-text hits."""
+        try:
+            from datetime import datetime, timezone
+
+            from mem import llm as mem_llm, recall, timeutil, tombstones
+            with self._lock:
+                row = self._conn.execute("SELECT MAX(ts) FROM raw_messages").fetchone()
+                try:
+                    now = timeutil.parse_ts(row[0])
+                except Exception:
+                    now = datetime.now(timezone.utc)
+                tomb = tombstones.open(config.TOMBSTONE_PATH)
+                try:
+                    return recall.answer(self._conn, tomb, mem_llm, question, now)
+                finally:
+                    tomb.close()
+        except Exception:
+            return self._fallback_answer(question)
+
+    def _fallback_answer(self, question: str) -> dict:
+        """Model-free fallback: top raw-text hits as evidence, honest abstention."""
+        words = re.findall(r"\w+", question or "")
+        evidence = []
+        if words:
+            try:
+                with self._lock:
+                    rows = self._conn.execute(
+                        "SELECT r.stream_id, r.text FROM fts_raw f JOIN raw_messages r "
+                        "ON r.stream_id=f.stream_id WHERE fts_raw MATCH ? ORDER BY rank LIMIT 3",
+                        (db.fts_query(words),)).fetchall()
+                evidence = [{"message_id": sid, "text": t} for sid, t in rows]
+            except Exception:
+                evidence = []
+        return {"answer": ABSTAIN, "evidence": evidence, "trace": []}
+
+    def act(self, request: str, world: dict) -> dict:
+        """Plan, check, execute and reply through mem.act (Task 12)."""
+        from datetime import datetime
+
+        from mem import act, llm as llm_mod, timeutil, tombstones
+        from mem.types import HandleInfo
+        with self._lock:
+            row = self._conn.execute("SELECT ts FROM raw_messages ORDER BY seq DESC LIMIT 1").fetchone()
+            try:
+                now = timeutil.parse_ts(row[0])
+            except Exception:
+                now = datetime.now().astimezone()
+            tomb = tombstones.open(config.TOMBSTONE_PATH)
+            try:
+                return act.run(self._conn, tomb, llm_mod, request, now,
+                               HandleInfo(None, None, timeutil.offset_min(now)), world)
+            finally:
+                tomb.close()
+"""Model client (D22): one urllib attempt, no response_format, JSON from the outermost braces."""
+import json
+import re
+import socket
+import time
+import urllib.request
+from dataclasses import dataclass
+
+from mem import config, tokens
+
+# kind -> (max_tokens, timeout seconds)
+PARAMS = {
+    "extract": (1000, 12),
+    "forget": (300, 12),
+    "answer": (600, 15),
+    "plan": (800, 20),
+    "reply": (400, 10),
+}
+JSON_KINDS = {"extract", "forget", "answer", "plan"}
+_FENCE = re.compile(r"```[a-zA-Z0-9_-]*")
+
+
+@dataclass
+class LLMResult:
+    ok: bool
+    text: str | None
+    error: str | None
+    latency_ms: int
+    est_tokens: int
+
+
+def _post(body: dict, timeout: float) -> dict:
+    url = config.OPENAI_BASE_URL.rstrip("/") + "/chat/completions"
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {config.OPENAI_API_KEY}"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def extract_json(text: str) -> str | None:
+    t = _FENCE.sub("", text)
+    a, b = t.find("{"), t.rfind("}")
+    if a == -1 or b <= a:
+        return None
+    return t[a:b + 1]
+
+
+def call(kind: str, messages: list[dict]) -> LLMResult:
+    max_tokens, timeout = PARAMS[kind]
+    est = tokens.estimate_messages(messages)
+    if est > config.MAX_CALL_TOKENS:
+        return LLMResult(False, None, "over_cap", 0, est)
+    body = {"model": config.MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": 0}
+    t0 = time.monotonic()
+
+    def done(ok, text, err):
+        return LLMResult(ok, text, err, int((time.monotonic() - t0) * 1000), est)
+
+    try:
+        resp = _post(body, timeout)
+    except (TimeoutError, socket.timeout):
+        return done(False, None, "timeout")
+    except Exception as e:  # URLError wrapping a timeout counts as timeout
+        if isinstance(getattr(e, "reason", None), (TimeoutError, socket.timeout)):
+            return done(False, None, "timeout")
+        return done(False, None, "http_error")
+    try:
+        content = resp["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        content = None
+    if not isinstance(content, str) or not content.strip():
+        return done(False, None, "empty")
+    if kind in JSON_KINDS:
+        js = extract_json(content)
+        if js is None:
+            return done(False, None, "json_invalid")
+        return done(True, js, None)
+    return done(True, content.strip(), None)
+
+
+def safe_call(client, kind: str, messages: list[dict]) -> LLMResult:
+    """Call `client.call` and always return an LLMResult. Accepts a client that returns a plain
+    string (test fakes) or raises: a raised timeout becomes `timeout`, anything else `http_error`."""
+    est = tokens.estimate_messages(messages)
+    t0 = time.monotonic()
+
+    def done(ok, text, err):
+        return LLMResult(ok, text, err, int((time.monotonic() - t0) * 1000), est)
+
+    try:
+        r = client.call(kind, messages)
+    except (TimeoutError, socket.timeout):
+        return done(False, None, "timeout")
+    except Exception:
+        return done(False, None, "http_error")
+    if isinstance(r, LLMResult):
+        return r
+    if not isinstance(r, str) or not r.strip():
+        return done(False, None, "empty")
+    js = extract_json(r)
+    return done(True, js, None) if js is not None else done(False, None, "json_invalid")
+"""Constants for the memory service. Env overrides where noted."""
+import os
+
+SCHEMA_VERSION = 1
+MAX_CALL_TOKENS = 8000
+MSG_CALL_BUDGET = 2
+MSG_TOKEN_BUDGET = 10000
+ANSWER_CALL_BUDGET = 2
+ANSWER_TOKEN_BUDGET = 4000
+ACT_CALL_BUDGET = 12
+ACT_TOKEN_BUDGET = 60000
+EXTRACT_TEXT_CAP = 4000
+SPLIT_PART_CAP = 3000
+MAX_READ_TOKENS = 6000
+SHORT_TURN_WORDS = 6
+FORGET_OVERLAP_MIN = 0.5
+FORGET_CANDIDATES = 3
+RECALL_LINES_TOKENS = 2400
+RECALL_INSTR_TOKENS = 600
+RECALL_CANDIDATES_MAX = 40
+FLIGHT_BUFFER_MIN = 165
+RULE_NEXT_MORNING = "07:00"
+JACCARD_MATCH_MIN = 0.6
+ACT_CAP_S = 60
+TOOL_TIMEOUT_S = 10
+TOOLS_REACHABLE_TIMEOUT_S = 5
+
+DB_PATH = os.environ.get("DB_PATH", "/tmp/memory.db")
+TOMBSTONE_PATH = os.environ.get("TOMBSTONE_PATH", "/tmp/memory-tombstones.db")
+LOG_DIR = os.environ.get("LOG_DIR", "/tmp/memory-logs")
+OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", "")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+MODEL = os.environ.get("MODEL", "deepseek/deepseek-v4.1-flash")
+# APP_KEYWORDS is added in Task 12.
+APP_KEYWORDS = {
+    "slack": ["slack", "dm", "message", "tell", "ping", "send", "channel", "let", "know", "remind them"],
+    "calendar": ["meeting", "1:1", "dinner", "dentist", "event", "calendar", "move", "reschedule", "decline",
+                 "free", "schedule", "appointment", "flight", "call", "lunch", "tonight", "tomorrow"],
+    "email": ["email", "mail", "reply", "inbox", "thread"],
+    "docs": ["doc", "document", "comment", "notes"],
+    "tasks": ["ticket", "task", "issue", "jira", "key"],
+    "reminders": ["remind", "reminder"],
+    "contacts": ["always"],
+}
+"""Output and write guards against forgotten terms (D12)."""
+from __future__ import annotations
+
+import re
+import unicodedata
+
+FIXED_REPLY = "You asked me to forget that."
+
+STOPWORDS = frozenset("""
+a about above after again against all also am an and any are as at be because been before being below
+between both but by can could did do does doing down during each few for from further had has have having
+he her here hers herself him himself his how i if in into is it its itself just me more most my myself no nor
+not now of off on once only or other our ours ourselves out over own same she should so some such than that
+the their theirs them themselves then there these they this those through to too under until up very was we
+were what when where which while who whom why will with would you your yours yourself yourselves
+let lets get got say says said tell told ask asked want need like make made going gone know
+""".split())
+
+DISTINCT_STOP = STOPWORDS | {"job", "work", "meeting", "call", "thing", "stuff", "people", "time", "day"}
+
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
+
+
+def normalise(s: str) -> str:
+    s = unicodedata.normalize("NFKC", s or "").casefold()
+    out = []
+    for ch in s:
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            continue
+        out.append(" " if cat.startswith("P") or cat.startswith("S") else ch)
+    return " ".join("".join(out).split())
+
+
+def _hit(norm_text: str, terms) -> bool:
+    padded = f" {norm_text} "
+    for t in terms:
+        n = normalise(t)
+        if n and f" {n} " in padded:
+            return True
+    return False
+
+
+def clean_answer(text: str, names, words_tier1) -> tuple[str, str]:
+    terms = list(names) + list(words_tier1)
+    if not terms or not _hit(normalise(text), terms):
+        return text, "none"
+    kept = [s for s in _SENT_SPLIT.split(text.strip()) if s and not _hit(normalise(s), terms)]
+    if not kept:
+        return FIXED_REPLY, "fixed_reply"
+    return " ".join(kept), "sentence_dropped"
+
+
+def _strings(v):
+    if isinstance(v, str):
+        yield v
+    elif isinstance(v, dict):
+        for x in v.values():
+            yield from _strings(x)
+    elif isinstance(v, (list, tuple)):
+        for x in v:
+            yield from _strings(x)
+
+
+def check_write(args: dict, tomb_terms) -> bool:
+    names, words = tomb_terms
+    terms = list(names) + list(words)
+    return any(_hit(normalise(s), terms) for s in _strings(args))
+
+
+def redact(text: str, terms) -> str:
+    out = text
+    for t in sorted({t for t in terms if t}, key=len, reverse=True):
+        out = re.sub(re.escape(t), "[removed]", out, flags=re.IGNORECASE)
+    return out
+"""Scan files for forgotten terms (byte search, case-insensitive)."""
+from pathlib import Path
+
+
+def _files(p: Path):
+    if p.is_dir():
+        for f in sorted(p.rglob("*")):
+            if f.is_file():
+                yield f
+    elif p.is_file():
+        yield p
+
+
+def scan(paths, terms) -> list[str]:
+    needles = [t.casefold().encode("utf-8") for t in terms if t]
+    hits: list[str] = []
+    if not needles:
+        return hits
+    for p in paths:
+        for f in _files(Path(p)):
+            try:
+                data = f.read_bytes()
+            except OSError:
+                continue
+            low = data.decode("utf-8", errors="ignore").casefold().encode("utf-8")
+            if any(n in low or n in data.lower() for n in needles):
+                hits.append(str(f))
+    return hits
+"""Structured logs. Only typed, non-free-text fields are allowed."""
+import json
+import os
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+from mem import config
+
+
+class LogFieldError(ValueError):
+    pass
+
+
+_CODE = re.compile(r"^[a-z_]{1,40}$")
+_ID = re.compile(r"^(m\d{1,5}|s\d{1,7}|n\d{1,7}|e\d{1,7})$")
+
+SCHEMAS = {
+    "ingest": {"stream_id": "id", "route": "code", "reason": "code", "rule": "code",
+               "est_tokens": "int", "latency_ms": "int", "finish": "code", "json_ok": "bool",
+               "stmts_written": "int", "stmts_dropped": "int", "raw_stored": "bool",
+               "indexed": "bool", "calls": "int", "truncated": "bool"},
+    "rebuild": {"trigger": "id", "run_ms": "float", "stmt_id": "id", "decision": "code",
+                "edges_added": "int", "edges_closed": "int", "edges_hidden": "int"},
+    "answer": {"question_no": "int", "tombstone_hit": "bool", "retrieved_ids": "int",
+               "current": "int", "replaced": "int", "est_tokens": "int", "latency_ms": "int",
+               "guard": "code", "abstained": "bool", "fallback": "bool"},
+    "act": {"request_no": "int", "apps": "int", "brief_items": "int", "plan_calls": "int",
+            "est_tokens": "int", "tool": "code", "tool_ok": "bool", "guard_block": "code",
+            "stop": "code", "time_ms": "int", "steps_run": "int"},
+    "forget": {"request_stream_id": "id", "path": "code", "targets": "int", "terms_tier1": "int",
+               "terms_tier2": "int", "rows_removed": "int", "stmts_removed": "int",
+               "scan_hits": "int", "time_ms": "int"},
+    "errors": {"stage": "code", "error": "code", "fallback_ran": "bool", "raw_stored": "bool",
+               "stream_id": "id"},
+}
+
+
+def _ok(kind: str, v) -> bool:
+    if kind == "bool":
+        return isinstance(v, bool)
+    if kind == "int":
+        return isinstance(v, int) and not isinstance(v, bool)
+    if kind == "float":
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+    if kind == "code":
+        return isinstance(v, str) and bool(_CODE.match(v))
+    if kind == "id":
+        return isinstance(v, str) and bool(_ID.match(v))
+    if kind == "ts":
+        if not isinstance(v, str):
+            return False
+        try:
+            datetime.fromisoformat(v)
+            return True
+        except ValueError:
+            return False
+    return False
+
+
+def write(log: str, record: dict) -> None:
+    schema = SCHEMAS.get(log)
+    if schema is None:
+        raise LogFieldError(f"unknown log: {log}")
+    for k, v in record.items():
+        kind = schema.get(k)
+        if kind is None:
+            raise LogFieldError(f"field not allowed in {log}: {k}")
+        if not _ok(kind, v):
+            raise LogFieldError(f"bad {kind} value for {log}.{k}")
+    out = dict(record)
+    out["ts"] = datetime.now(timezone.utc).isoformat()
+    d = Path(os.environ.get("LOG_DIR", config.LOG_DIR))
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / f"{log}.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(out, ensure_ascii=False) + "\n")

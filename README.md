@@ -363,3 +363,28 @@ python3 -m harness.run --system http://localhost:8000 --data data/dev/persona_a 
 ### Libraries and models
 
 Runtime: none beyond the Python standard library (SQLite with FTS5 comes with Python). Tests: `pytest` (`requirements-dev.txt`). Runtime model: `deepseek/deepseek-v4.1-flash` through `OPENAI_BASE_URL`. The code was written with Claude coding agents (Haiku 5.5 for implementation, Sonnet for review and audit).
+
+
+## Run & Submission Checklist
+
+- **Run the service locally**
+  ```bash
+  python3 server.py            # serves on port 8000
+  docker compose up --build -d # same service in Docker
+  ```
+- **Verify the checker**
+  ```bash
+  python3 scripts/check_submission.py . --live http://localhost:8000
+  ```
+  It must output `OK` (no FAILs).
+- **Commit & push**
+  ```bash
+  git add .
+  git commit -m "Final submission – design, readme, prompt_history"
+  git push origin main
+  ```
+- **Submit via Hawk Eye**
+  ```bash
+  ./hawk-eye-collector submit
+  ```
+  Then fill the submission form with the repo URL and the final commit SHA (`git rev-parse HEAD`).

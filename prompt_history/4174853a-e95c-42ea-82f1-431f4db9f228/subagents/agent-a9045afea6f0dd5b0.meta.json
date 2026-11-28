@@ -1,0 +1,1 @@
+{"agentType":"general-purpose","isBuiltIn":true,"description":"Hand-grade persona A answers and actions for both runs","toolUseId":"toolu_013uvzXyyRjstm6TuHCx6Hyw","spawnDepth":1,"requestShape":"background","requestNonInteractive":true,"model":"sonnet","pickedEffortModel":"claude-haiku-5-5","finished":true}

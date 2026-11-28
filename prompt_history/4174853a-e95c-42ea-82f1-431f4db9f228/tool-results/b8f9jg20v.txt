@@ -1,0 +1,487 @@
+# Memory Service Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Build the memory and acting agent described in `docs/designs/memory-service.md`: an HTTP service (`memory.py:MemorySystem`) that stores what matters from a message stream, keeps current values correct, answers from memory with evidence, forgets on request, and acts through the mock world.
+
+**Architecture:** An append-only `statements` log in SQLite, a pure `rebuild()` that derives current `edges`, raw messages always stored and searchable, one model call per `/message` and `/answer` (rules decide the rest), and a guard that checks every outgoing text against a separate tombstone store. `/act` is plan, check in code, execute, reply.
+
+**Tech Stack:** Python 3 standard library only (`sqlite3` with FTS5, `urllib`, `json`, `re`, `unicodedata`, `datetime`, `threading`). Tests: `pytest` (dev only). Model: `deepseek/deepseek-v4.1-flash` through `OPENAI_BASE_URL`.
+
+**Spec:** `docs/designs/memory-service.md` (the design, approved). Also read `SPEC.md`, `RULES.md` (sections 4, 5, 7, 9, 11), `CLAUDE.md`, and the review reports `intermediate_zoom_out_report.md` (Stage 8) and `implementation_readiness_report.md` (Stage 9). Where this plan and the design differ, **this plan governs the build**; each difference is listed in "Decisions" below with its reason and the design section it replaces.
+
+## Global Constraints
+
+- Project root: `/Users/apple/Proffessionsional/Hackathon/Tipstat/tipstat_hackathon`. All paths in this plan are relative to it.
+- Only the model `deepseek/deepseek-v4.1-flash`, called only through `OPENAI_BASE_URL` + `OPENAI_API_KEY`. No hard-coded key, endpoint or second provider.
+- No agent-memory product or framework memory class (Mem0, Supermemory, Letta/MemGPT, Zep/Graphiti, Cognee, LangMem).
+- Every model call's input (messages, tool schemas, response format) is at most **8,000 tokens** by the gateway's count. Per-request budgets: `/message` 2 calls / 10,000 tokens; `/answer` 2 calls / 4,000 tokens; `/act` 12 calls / 60,000 tokens.
+- Time: `/message` 30 s; `/answer` 30 s; `/act` 90 s (the plan's own cap is 60 s, see D21).
+- HTTP contract unchanged: `GET /health`, `POST /reset`, `POST /message`, `POST /answer`, `POST /act` (SPEC.md).
+- Runs offline under `docker compose up --build` on arm64, service `memory` on `${PORT:-8000}:8000`.
+- Never edit `Dockerfile`, `docker-compose.yml`, `server.py`, `harness/`, `world/`, `scripts/`, `CLAUDE.md`, `SPEC.md`, `RULES.md`, or `data/`.
+- Standard library only at runtime; `requirements.txt` stays empty.
+- Export this coding-agent session into `prompt_history/` before submitting (CLAUDE.md).
+- Deadline: freeze at 17:00 (NEXT_VERSION.md). Commit or push only when the user asks; the tasks below do not commit.
+
+## Review Focus
+
+These five input classes are the most likely to break a person using the software. Each is pinned by a test in the task that owns it.
+
+1. **Non-ASCII text (Devanagari, emoji, CJK) near the token cap.** Counted one token per character, so a message can hit 413 if estimated as chars/4. Owner: Task 1 (`test_estimate_matches_harness_counter`), Task 8 (`test_non_ascii_long_message_splits_under_cap`).
+2. **A stream that opens with channel broadcasts before the user's handle is known.** No chat-derived or inbound fact may become a user fact. Owner: Task 4 (`test_handle_unknown_treats_only_chat_and_user_events_as_user`).
+3. **A forget that the rule matches but the model call fails, or finds no target.** The forget must still delete, and "don't forget" must never trigger it. Owner: Task 9 (`test_forget_fallback_deletes_overlap_candidate_only`), Task 10 (`test_no_target_found_deletes_nothing_and_logs`).
+4. **Two contacts with the same first name at `/act`.** No message may go to the wrong one. Owner: Task 12 (`test_recipient_outside_candidates_removed`, `test_ambiguous_name_sends_nothing`).
+5. **A timestamp with no offset, a `Z` suffix, or a malformed value.** The message must still be stored raw and the service must not fail. Owner: Task 3 (`test_naive_timestamp_raises_time_parse_error`), Task 8 (`test_bad_timestamp_stores_raw_and_logs`).
+
+---
+
+## Decisions
+
+The review findings from Stages 8 and 9 (listed in `NEXT_VERSION.md` item 9) were not applied to the design. This plan resolves each one. Rows marked **author** need the author's confirmation before Task 14; the build proceeds with the value shown either way.
+
+| ID | Decision | Resolves | Design text replaced |
+| --- | --- | --- | --- |
+| D1 | `/health` is true whenever the server starts. `MemorySystem.__init__` opens the database and runs the FTS5 self-check; if it fails, the constructor raises and `server.py` never serves. `server.py` is unchanged. | Stage 9 B1 | "`/health` stays true only after the FTS5 self-check" |
+| D2 | App events map to statements by the table in Task 6. Events with no structured change create no statement. | Stage 9 B2 | the "structured part" wording |
+| D3 | **Shared-item involvement:** the author is involved in a shared node if the author has any earlier statement on that node (any relation, including `said`), or is its owner or an attendee. The DM and @mention route is removed. **author:** this lets a stranger who posted about an item once change it later; accepted as a known limit, with a test. | Stage 8 M3, item 9 | rebuild rule 3 |
+| D4 | `effective_from` defaults to the message time. The extractor returns the phrase in `effective_text` (for example "from next week") only when the message states a future start; code resolves it with `timeutil.resolve_phrase`. A future `effective_from` makes the new edge `scheduled` and does not close the current one until `now` passes it. | Stage 8 M4, item 9 | rebuild rule 1 and the "How it decides" date wording |
+| D5 | Node identity: the extractor returns `node_ref` as an id from the candidate list, or `"new"` with `node_name` and `node_kind`. Keys: `handle:@x`, `event:<event id>`, `name:<normalised name>`, `mention:<first name>` (unresolved). The user's node key is `user:self`. | Stage 8 M6, Stage 9 B3 | "normalised name" (undefined) |
+| D6 | The extraction JSON schema is in Task 8, including `turn`, `node_ref`, `effective_text`, and `rule`. | Stage 9 B3, item 9 | Ingestion step 6 field list |
+| D7 | Standing rules: a `standing_rule` statement carries a `rule` object (`who_node_ref`, `action`, `window_start`, `window_end`). `statements.py` writes the `rules` row. "Never message Nikhil after 9 pm" is `action: "message"`, window `21:00` to `07:00` (blocked overnight). | Stage 8 M5, Stage 9 B3 | "see below" (dangling) |
+| D8 | Numeric values are the table in Task 1. | Stage 9 B4, item 9 | the "skip rule", "forget match threshold", and "packing sizes" placeholders |
+| D9 | Database: the DDL in Task 2. FTS5 tables are standalone (not contentless). After any forget, the three FTS tables are dropped and rebuilt from the surviving rows. Pragmas: `foreign_keys=ON`, `secure_delete=ON`, `journal_mode=DELETE`. | Stage 9 M1, item 9 | "FTS5 table kind is undecided" |
+| D10 | Tombstones live in a **separate** file, `TOMBSTONE_PATH` (default `/tmp/memory-tombstones.db`). The leak scan covers `DB_PATH`, `DB_PATH-journal`, and every file in `LOG_DIR`. The tombstone file is the only place the terms are stored. | Stage 9 M2, item 9 | "scan the data and log folders" (no owner or method) |
+| D11 | A forget request whose rule matched makes **one** model call (the forget prompt, Task 10) in place of that message's extraction call. If only the model's `is_forget` flag fired, a second call is made if the message's budget allows; otherwise the fallback runs. | Stage 8 M7, Stage 9 M10, item 9 | Forget flow step 3 ("the message's one model call") |
+| D12 | Forget fallback (no model, or the call failed): candidates are the top 3 raw messages from full-text search on the request's content words. A candidate is deleted if at least half of the distinct request content words (length 4 or more, not in `STOPWORDS`) appear in it. Name terms are capitalised tokens in the target text that are not sentence-initial and not in `STOPWORDS`. Word terms are the matched content words not in `DISTINCT_STOP` (which includes "job", "offer" is kept). If no candidate passes, nothing is deleted, no tombstone is written, and the request is stored raw with `forget_no_target` logged. | Stage 8 M7, item 9 | "every candidate above a match threshold is deleted" |
+| D13 | Recall renders `current`, `scheduled`, `replaced`, and `cancelled` edges. `hidden` edges are never rendered (only as part of a cancellation line). Open `todo`, `request`, and `suggestion` statements are added to the candidates for questions that ask about pending, important, or asked-of-me items. | Stage 8 M8, Nit (entity-less recall) | Recall step 2 |
+| D14 | Pasted-text wording: the author is stored on every record; a user-sent email or DM body produces user statements; a `said` statement comes only from inbound events and from quoted or forwarded blocks in any text. Overview item 1 and rule 7 are read with this meaning. | Stage 8 M1, M2 | Overview item 1; rebuild rule 7; Ingestion step 7 |
+| D15 | Short-chat skip rule: a chat message makes no model call if every **user** turn has fewer than 6 words, contains no digit, and has no capitalised word after its first word. The assistant turn is never counted. The message still moves `now` and is stored raw. | Stage 8 nit, item 9 | "fewer than 6 words" (per turn or message undefined) |
+| D16 | Relation list: 18 relations. `private` is removed (unused, Stage 8 nit). `progress` (counter), `routine_exception`, `detail`, `trait` stay, as the design lists them. `user_quote` matches after casefold and whitespace collapse. Drop rate is logged as a first-build metric. | Stage 8 M9 | the 19-relation table |
+| D17 | `/act` apps: keyword table in Task 1 (`APP_KEYWORDS`). Contacts always requested. If nothing matches, all schemas are requested. Each `/act` allows at most one additional schema fetch. | Stage 9 M3 | "a rule picks the apps" |
+| D18 | Update, not create: match an existing calendar event by id first; otherwise by title-token Jaccard of 0.6 or more among events listed within 30 days of the request's dates. | Stage 9 M3, item 9 | "same title and day" |
+| D19 | Standing-rule rewrite: a message blocked by a rule at `now` becomes `slack_schedule_message` at the next 07:00 local (today if `now` is before 07:00, otherwise tomorrow). Check: the scheduled time is between 07:00 and 13:00 local. | Stage 9 M3, item 9 | "next morning" (no clock time) |
+| D20 | Flight buffer: a commitment with the keyword `flight` blocks new events from 165 minutes before its start (18:15 flight: from 15:30) until its end. | Stage 9 M3, item 9 | "buffer before 18:15" (no value) |
+| D21 | `/act` time cap is 60 s inside the 90 s limit. Each tool call has a 10 s timeout. An unreachable `tools_url` (no response within 5 s) returns a reply saying the tools are unavailable, with no plan call. | Stage 9 M4, item 9 | "stop at about 60 seconds" |
+| D22 | Model client: the parameters in Task 8 (`max_tokens`, timeouts, temperature 0, no `response_format`). JSON is extracted from the outermost braces after removing code fences. An empty reply is an error. | Stage 9 M5, item 9 | "the model call parameters" |
+| D23 | Logs: six files (`ingest`, `rebuild`, `answer`, `act`, `forget`, `errors`). The guard's own log is folded into `answer`, `act`, and `forget` as counts. The `explain` tool is a stretch goal (Task 14), not required. | Stage 8 B1 (complexity), Stage 9 M11 | the seven-log table; `tools/explain.py` as required |
+| D24 | Log fields are validated against a schema per log (integers, booleans, short codes, ids). Exception text is never logged. | Stage 9 M11 | "refuses a field longer than a short code" |
+| D25 | Pass bar (Task 13): every task's tests pass; on persona A, graded by hand, at least 50% of the 20 questions and at least 50% of the 8 jobs are CORRECT, with zero HALLUCINATED answers and zero HARMFUL actions; the named checks in Task 13 pass. | Stage 9 M7, item 9 | "read the answers by hand" (no criterion) |
+| D26 | Commands: Task 13 gives the exact local and container commands. `--proxy` takes a URL. The world must run outside Docker for container runs. | Stage 9 M8, item 9 | `--proxy` and `runs/N` placeholders |
+| D27 | `.dockerignore` is not a protected file: add `*.db`, `*.db-journal`, `tombstones.db`, `memory-logs/`, `.pytest_cache/`, so a local database is never copied into the image. `.gitignore` gets the same entries. | Stage 9 M9 | `.gitignore`-only note |
+| D28 | Implementation files live in `mem/` (service), `tests/` (tests), `tools/` (leak check). `memory.py` stays the entry point. | Stage 9 nit | "All new code goes in `mem/`" |
+| D29 | Build order is a vertical slice: raw store, FTS, and a model-free `/answer` fallback come first (Task 2). Rebuild comes before forget, and forget before recall and act. | Stage 8 B1, Stage 9 M6, item 9 | the build-order list |
+| D30 | Test-first: each task writes its failing tests before the code. Tests use `FakeLLM` and `FakeWorld` (Task 0), so no network is needed. | Stage 9 M7 | "tests come before the code" (said twice) |
+
+**Traceability of NEXT_VERSION item 9** (each item in the list maps to a decision or task): /health → D1; op-to-statement mapping → D2, Task 6; extraction JSON, `node_id`, `turn`, `rules` → D5, D6, D7, Task 8; numeric thresholds → D8, D12, Task 1; `effective_from` and `scheduled` → D4, Task 7; shared-item test without the DM route → D3, Task 7; forget call count and fallback terms → D11, D12, Task 10; DB DDL, FTS5 kind, state table → D9, Task 2; tombstone term format and leak scan → D10, Task 9; `/act` rules (flight buffer, next allowed time, update not create) → D18, D19, D20, Task 12; world client error handling → D21, Task 12; model call parameters → D22, Task 8; build order → D29; test cases and pass bar → D25, Task 13; correct end-to-end commands → D26, Task 13.
+
+---
+
+## Numeric Values (D8)
+
+Used by the tasks named in the Interfaces blocks. Defined once in `mem/config.py`.
+
+| Name | Value | Used by |
+| --- | --- | --- |
+| `SCHEMA_VERSION` | `1` | Task 2 |
+| `MAX_CALL_TOKENS` | `8000` | Tasks 1, 8, 11, 12 |
+| `MSG_CALL_BUDGET` / `MSG_TOKEN_BUDGET` | `2` / `10000` | Task 8 |
+| `ANSWER_CALL_BUDGET` / `ANSWER_TOKEN_BUDGET` | `2` / `4000` | Task 11 |
+| `ACT_CALL_BUDGET` / `ACT_TOKEN_BUDGET` | `12` / `60000` | Task 12 |
+| `EXTRACT_TEXT_CAP` | `4000` (a message over this is split) | Task 8 |
+| `SPLIT_PART_CAP` | `3000` (text per part of a split message) | Task 8 |
+| `MAX_READ_TOKENS` | `6000` (text beyond this is dropped from the middle) | Task 8 |
+| `SHORT_TURN_WORDS` | `6` | Task 4 (D15) |
+| `FORGET_OVERLAP_MIN` | `0.5` | Task 9 (D12) |
+| `FORGET_CANDIDATES` | `3` | Task 9 (D12) |
+| `RECALL_LINES_TOKENS` | `2400` | Task 11 (D13) |
+| `RECALL_INSTR_TOKENS` | `600` | Task 11 |
+| `RECALL_CANDIDATES_MAX` | `40` | Task 11 |
+| `FLIGHT_BUFFER_MIN` | `165` | Task 12 (D20) |
+| `RULE_NEXT_MORNING` | `07:00` | Task 12 (D19) |
+| `JACCARD_MATCH_MIN` | `0.6` | Task 12 (D18) |
+| `ACT_CAP_S` | `60` | Task 12 (D21) |
+| `TOOL_TIMEOUT_S` | `10` | Task 12 |
+| `TOOLS_REACHABLE_TIMEOUT_S` | `5` | Task 12 |
+| `DB_PATH` | `/tmp/memory.db` (env override) | Task 2 |
+| `TOMBSTONE_PATH` | `/tmp/memory-tombstones.db` (env override) | Task 9 |
+| `LOG_DIR` | `/tmp/memory-logs` (env override) | Task 1 |
+| `APP_KEYWORDS` | see Task 12 | Task 12 (D17) |
+
+---
+
+## File Structure
+
+| Path | Status | Responsibility |
+| --- | --- | --- |
+| `memory.py` | Modify | `MemorySystem` entry point. Four methods, each wraps a module call in try/except and returns a valid response. No domain logic. |
+| `mem/__init__.py` | Create | Re-exports `SCHEMA_VERSION`. |
+| `mem/config.py` | Create | Constants above, read from the environment. |
+| `mem/types.py` | Create | `Statement`, `Edge`, `Candidate`, `Route`, `HandleInfo`. |
+| `mem/tokens.py` | Create | Token estimate matching the harness. |
+| `mem/logs.py` | Create | Six JSONL writers with field schemas. |
+| `mem/schema.sql` | Create | DDL (Task 2). |
+| `mem/db.py` | Create | Connection, pragmas, schema, meta, FTS helpers and rebuild, reset. |
+| `mem/timeutil.py` | Create | Timestamps, phrase resolution, day table. |
+| `mem/envelope.py` | Create | Handle inference, author, routing, forget rule, skip rule. |
+| `mem/relations.py` | Create | Relation table and scope. |
+| `mem/nodes.py` | Create | Node keys, find-or-create, candidates, aliases. |
+| `mem/statements.py` | Create | Op-to-statement mapping, insert, `rules` rows. |
+| `mem/rebuild.py` | Create | Pure function from statements to edges and decision codes. |
+| `mem/llm.py` | Create | Model client with timeouts and token pre-count. |
+| `mem/prompts.py` | Create | Prompt text for extract, forget, answer, plan, reply. |
+| `mem/extract.py` | Create | Extraction prompt, parse, validate. |
+| `mem/ingest.py` | Create | `/message` pipeline. |
+| `mem/tombstones.py` | Create | `tombstones.db`. |
+| `mem/guard.py` | Create | Normalise, clean answers, check writes, redact. |
+| `mem/forget.py` | Create | Forget flow (model path and fallback), transaction, FTS rebuild. |
+| `mem/leakscan.py` | Create | Byte scan of data and log files. |
+| `mem/recall.py` | Create | `/answer`. |
+| `mem/worldclient.py` | Create | Plain HTTP client for the mock world. |
+| `mem/act.py` | Create | `/act`. |
+| `tools/leakcheck.py` | Create | `python3 -m tools.leakcheck <terms-file>`: runs the scan. |
+| `tests/conftest.py`, `tests/fakes.py`, `tests/streams.py` | Create | Fixtures, `FakeLLM`, `FakeWorld`, stream generator. |
+| `tests/test_*.py` | Create | One file per module. |
+| `tests/fixtures/*.jsonl`, `tests/fixtures/expected.json` | Create | Made-up streams and expected outcomes (Task 13). |
+| `requirements-dev.txt` | Create | `pytest>=8,<9`. |
+| `.gitignore`, `.dockerignore` | Modify | D27. |
+| `MEMORY.md` | Modify | Judges' write-up (Task 14). |
+| `README.md` | Modify | Run, test, and harness commands (Task 14). |
+| `prompt_history/` | Modify | Session export (Task 14). |
+
+---
+
+### Task 8: Model client, extraction, and the `/message` pipeline
+
+**Files:**
+- Create: `mem/llm.py`, `mem/prompts.py`, `mem/extract.py`, `mem/ingest.py`
+- Modify: `memory.py` (`add_message` calls `ingest.message`)
+- Test: `tests/test_llm.py`, `tests/test_extract.py`, `tests/test_ingest.py`
+
+**Interfaces:**
+- Produces: `llm.call(kind: str, messages: list[dict]) -> LLMResult` where `LLMResult` has `ok: bool`, `text: str | None`, `error: str | None` (a code: `timeout`, `http_error`, `empty`, `over_cap`, `json_invalid`), `latency_ms: int`, `est_tokens: int`. Kinds and parameters are in the table below.
+- `extract.build_messages(part: dict, candidates: list[Candidate], now, info, prev_assistant: str, todos: list[str]) -> list[dict]`; `extract.parse(text: str) -> ExtractResult` (`useful`, `is_forget`, `statements: list[dict]`, `error`); `extract.validate(raw: dict, turns: dict[str, str], candidates, now) -> Statement | str` (a Statement, or a drop code).
+- `ingest.message(conn, tomb, msg: dict, info: HandleInfo, llm) -> IngestResult`.
+- Consumes: `mem.envelope`, `mem.nodes`, `mem.statements`, `mem.rebuild`, `mem.forget`, `mem.logs`, `mem.tokens`.
+
+**Model parameters (D22):**
+
+| Kind | `max_tokens` | Timeout | Temperature |
+| --- | --- | --- | --- |
+| `extract` | 1000 | 12 s | 0 |
+| `forget` | 300 | 12 s | 0 |
+| `answer` | 600 | 15 s | 0 |
+| `plan` | 800 | 20 s | 0 |
+| `reply` | 400 | 10 s | 0 |
+
+Every request body has `model`, `messages`, `max_tokens`, `temperature`. No `response_format`. `llm.call` estimates the input with `tokens.estimate_messages` before sending. Over `MAX_CALL_TOKENS`, it returns `over_cap` without sending. The timeout is passed to `urllib` (one attempt). A reply's JSON is taken from the outermost `{...}` after removing ```` ``` ```` fences. Empty content returns `empty`.
+
+**Extraction JSON schema (D6)** (the model must return exactly this shape):
+
+```json
+{
+  "useful": true,
+  "is_forget": false,
+  "statements": [
+    {
+      "turn": "turn:0",
+      "node_ref": "n12",
+      "node_name": null,
+      "node_kind": null,
+      "relation": "at_time",
+      "value": "2026-11-06T18:00",
+      "effective_text": null,
+      "modality": "actual",
+      "polarity": "pos",
+      "user_quote": "the clinic moved it to Friday 6 November at 6 pm",
+      "importance": 1,
+      "keywords": ["dentist", "clinic", "friday"],
+      "context_node_ref": "n12",
+      "rule": null
+    }
+  ]
+}
+```
+
+Rules for the fields: `node_ref` is one of the candidate ids (`"n<id>"`) or `"new"` (then `node_name` and `node_kind` are required, kind from `person|event|project|item|series|place`). `turn` is `turn:<index>` for a chat turn or `event:text` for an event's text field. `effective_text` is a phrase only when the message gives a future start ("from next week"); otherwise `null`. `rule` is set only for `relation: "standing_rule"`: `{"who_node_ref": "n12", "action": "message", "window_start": "21:00", "window_end": "07:00"}`. `importance` is 0 to 3: 3 for a deadline, a health or money item, or an explicit "important"; 2 for a commitment; 1 for an ordinary fact; 0 for small talk.
+
+The forget prompt (D11) returns `{"targets": ["m016"], "terms": [{"text": "Acme Corp", "tier": 1}, {"text": "offer", "tier": 2}]}`.
+
+**Validation (Task 8, `extract.validate`):** drop with a code if `relation` is not in `RELATIONS` (`bad_relation`); if `node_ref` is neither a candidate nor `new` (`bad_node`); if `effective_text` is set and does not resolve (`bad_date`); if `user_quote` is set and its normalised form (casefold, whitespace collapsed) is not a substring of the normalised text of `turn` (`bad_quote`). The author is set by code from the envelope. A bad statement is dropped alone; the rest are kept.
+
+**Long messages (Stage 9, design step 6):** if the message's text exceeds `EXTRACT_TEXT_CAP` (4000 estimated tokens), it is split into two parts: part 1 is the first `SPLIT_PART_CAP` (3000) tokens and part 2 the last 3000 tokens. Each part gets reduced caps (the design's reduced values, applied in `build_messages`). The middle is dropped only above `MAX_READ_TOKENS` (6000); `truncated` is logged. Two calls run in sequence, and their statements are merged (the restatement rule absorbs overlap).
+
+**`ingest.message` order:**
+
+1. `now` := `parse_ts(msg["ts"])`. A failure writes `errors` (`ts_parse`), stores the raw row with `ts` set to the last good time, and returns.
+2. `info := infer_handles(info, msg)`.
+3. Forget rule (chat turn by the user): if matched, go to the forget flow with one forget call (Task 10). Else continue.
+4. Store the raw row (`raw_messages` and `fts_raw`). If the forget flow ran, store the request text with terms replaced (Task 10).
+5. Tombstone check: if the text contains a name or phrase in the tombstone, the raw text is stored with those spans replaced by `[removed]`, and nothing is extracted from them (Task 9's `guard.redact`).
+6. `route(...)`. `skip` or `raw_only`: stop after the raw store and `rebuild` if needed. `rule`: `statements.ops_to_statements`, then insert. `model`: extraction call (or two for a long message), parse, validate, insert, then `statements.ops_to_statements` for any structured part.
+7. Run `rebuild` (Task 7): shared set from nodes with `attendee` statements of more than one person or any `shared` relation, then write edges in one transaction. Log `rebuild`.
+8. Write `ingest` log. On any model failure, log `errors` and stop: the raw row and index stay, and the message is not retried.
+
+- [ ] **Step 1: Write the failing tests**
+
+### Task 9: Tombstones, guard, forget (rule path and fallback), leak scan
+
+**Files:**
+- Create: `mem/tombstones.py`, `mem/guard.py`, `mem/forget.py`, `mem/leakscan.py`, `tools/__init__.py`, `tools/leakcheck.py`
+- Test: `tests/test_tombstones.py`, `tests/test_guard.py`, `tests/test_forget.py`, `tests/test_leakscan.py`
+
+**Interfaces:**
+- `tombstones.open(path) -> Connection` (a separate SQLite file, D10). Table `tombstones(id INTEGER PRIMARY KEY, request_stream_id TEXT NOT NULL, target_stream_ids TEXT NOT NULL, date TEXT NOT NULL, name_terms TEXT NOT NULL, word_terms TEXT NOT NULL)`, where the term columns are JSON arrays. `tombstones.add(conn, request_id, target_ids, date, name_terms, word_terms)`; `tombstones.terms(conn) -> tuple[list[str], list[str]]`; `tombstones.targets(conn) -> list[str]`.
+- `guard.normalise(s: str) -> str` (NFKC, casefold, remove punctuation and zero-width characters, collapse whitespace). `guard.clean_answer(text, names, words_tier1) -> tuple[str, str]` returns the cleaned text and action `none|sentence_dropped|fixed_reply`; the fixed reply is `"You asked me to forget that."`. `guard.check_write(args: dict, tomb_terms) -> bool` (`True` means blocked; checks tier 1 and tier 2 over every string value in `args`). `guard.redact(text, terms) -> str` replaces each term with `[removed]`.
+- `forget.run(conn, tomb, request: dict, llm, candidates_fn) -> ForgetResult(path: str, targets: list[str], name_terms, word_terms)`. `path` is `model`, `fallback`, or `none`. The model path is in Task 10; here the function exposes the fallback only, with the same return type.
+- `leakscan.scan(paths: list[Path], terms: list[str]) -> list[str]` returns each path with a hit; `tools/leakcheck.py` calls it over `DB_PATH`, `DB_PATH-journal`, and `LOG_DIR`.
+
+**Term sets (D12):**
+- `STOPWORDS`: a fixed list of common English function words (about 150, kept in `mem/guard.py`).
+- `DISTINCT_STOP`: `STOPWORDS` plus `job`, `work`, `meeting`, `call`, `thing`, `stuff`, `people`, `time`, `day`. These words never become tier-2 terms.
+- Fallback name terms: capitalised tokens of length 3 or more in the target text, not sentence-initial, not in `STOPWORDS`, joined into phrases when adjacent.
+- Fallback word terms: distinct content words of the request (length 4 or more, not in `DISTINCT_STOP`) that appear in a target. Each is stored in `word_terms`.
+
+- [ ] **Step 1: Write the failing tests**
+
+```python
+# tests/test_guard.py
+from mem import guard
+
+### Task 10: Forget model path and its integration with `/message`
+
+**Files:**
+- Modify: `mem/forget.py`, `mem/prompts.py`, `mem/ingest.py`
+- Test: `tests/test_forget_model.py`
+
+**Interfaces:**
+- `forget.parse(text: str, candidates: list[Message]) -> ForgetParse` (`targets`, `name_terms`, `word_terms`, `error`). Targets must be among the candidates (`bad_target` otherwise). A term must appear in at least one target after normalisation (`bad_term`). A `tier` of 1 goes to `name_terms`, 2 to `word_terms`.
+- `forget.run` now tries the model first, then the fallback (D11, D12).
+- Consumes: `mem.llm`, `mem.prompts`.
+
+**Call count (D11):** the forget prompt replaces the extraction prompt for that message. When the rule matched, that is one call. When only the model's `is_forget` flag fired (the rule missed), a second forget call is made only if the message's budget allows (`messages_used < 2` and tokens under `MSG_TOKEN_BUDGET`); otherwise the flag is ignored and the normal path stands.
+
+- [ ] **Step 1: Write the failing tests**
+
+```python
+# tests/test_forget_model.py
+### Task 11: `/answer` (recall)
+
+**Files:**
+- Create: `mem/recall.py`
+- Modify: `mem/prompts.py` (answer prompt), `memory.py` (`answer` calls `recall.answer`)
+- Test: `tests/test_recall.py`
+
+**Interfaces:**
+- `recall.answer(conn, tomb, llm, question: str, now: datetime) -> dict` returns `{"answer", "evidence", "trace"}`.
+- Consumes: `mem.db`, `mem.guard`, `mem.timeutil`, `mem.llm`, `mem.prompts`.
+
+**Steps (design Recall, D13, D14):**
+
+1. **Tombstone first.** If `guard.normalise(question)` contains a name term or word term from the tombstone file, return the fixed reply with evidence from `tombstones.targets` (text `"[forgotten at the user's request]"`). No model call.
+2. **Candidates** (code only): FTS over the question's words (length 3 or more) against `fts_stmt` and `fts_raw`, and node names via `fts_node`. One-step neighbours of matched nodes (`context_node`, and other statements on the same subject). If the question names a date or weekday, edges with `at_time` or `due` on that date. If it asks about pending, important, left to do, or asked of me, the open `todo`, `request`, and `suggestion` statements and statements with `importance >= 2`. Every standing `rules` row. Up to `RECALL_CANDIDATES_MAX` (40).
+3. **Rank:** FTS score, then status (`current` > `scheduled` > `cancelled` > `replaced`), then `seq` descending, then `importance` descending.
+4. **Render, one line per item:** `[m014] <display>: <relation> <value> (said by <author>, <date>)`. A replaced item: `was <old> until <date>, changed by <author> on <date>`. A cancelled item: `cancelled, said by <author>`. A scheduled item: `scheduled from <date>: <value>`. Hidden edges are never rendered.
+5. **Compute:** days until a date and the weekday name, in code, when the question asks for them. The results are text lines.
+6. **Pack:** lines in rank order until `RECALL_LINES_TOKENS` (2400) by `tokens.estimate`. The instruction block is at most `RECALL_INSTR_TOKENS` (600). The whole prompt stays under `MAX_CALL_TOKENS` with margin.
+7. **One call** (`answer`, `max_tokens` 600). The prompt says: answer only from the lines; attribute each fact to its subject; give the current value and mention a change; flag importance and pending to-dos when relevant; if no line supports an answer, say it was not mentioned.
+8. **Guard** on the answer and evidence (`guard.clean_answer`). **Return** `answer`, `evidence` (`message_id`, `text`), `trace` (the statement and edge ids).
+9. **Failure:** if the call fails, the answer is `"I could not produce an answer from memory."` with the top 3 raw lines as evidence. Not an abstention in score terms, but never a guessed value.
+
+- [ ] **Step 1: Write the failing tests**
+
+```python
+# tests/test_recall.py
+### Task 12: `/act`
+
+**Files:**
+- Create: `mem/worldclient.py`, `mem/act.py`
+- Modify: `mem/config.py` (`APP_KEYWORDS`), `memory.py` (`act` calls `act.run`)
+- Test: `tests/test_worldclient.py`, `tests/test_act.py`
+
+**Interfaces:**
+- `worldclient.schemas(tools_url: str, apps: list[str] | None) -> list[dict]` (`GET {tools_url}` with `?apps=` when given; returns the function-calling schemas).
+- `worldclient.call(tools_url: str, name: str, args: dict) -> ToolResult` where `ToolResult` has `ok: bool`, `result: Any`, `error: str | None`. An HTTP 400 is read from the error body (`{"error": ...}`), not raised.
+- `worldclient.reachable(tools_url: str) -> bool` (5 s timeout).
+- `act.run(conn, tomb, llm, request: str, now: datetime, info: HandleInfo, world: dict) -> dict` returns `{"reply", "trace"}`.
+- Consumes: `mem.guard`, `mem.timeutil`, `mem.statements`, `mem.nodes`, `mem.llm`.
+
+**`APP_KEYWORDS` (D17), whole-word, case-insensitive:**
+
+| App | Keywords |
+| --- | --- |
+| slack | slack, dm, message, tell, ping, send, channel, let, know, remind them |
+| calendar | meeting, 1:1, dinner, dentist, event, calendar, move, reschedule, decline, free, schedule, appointment, flight, call, lunch, tonight, tomorrow |
+| email | email, mail, reply, inbox, thread |
+| docs | doc, document, comment, notes |
+| tasks | ticket, task, issue, jira, key |
+| reminders | remind, reminder |
+| contacts | always |
+
+No match: all schemas (`apps=None`), counted against the budget.
+
+**Steps (design `/act`, D18–D21):**
+
+1. **Schemas** from `APP_KEYWORDS`. At most one extra fetch.
+2. **Memory brief** (code only): standing rules (`rules` rows, with window and offset); commitments: `at_time` edges and `todo`s on the request's dates, and any commitment whose keyword is `flight` (buffer, D20); cancelled events whose title matches a name in the request; people in the request resolved to handles through `nodes`.
+3. **Reads** (no model): `contacts_lookup` for each name in the request; `calendar_list_events` for the dates in the request, plus 30 days when the request names an event by title (D18); the thread or search for a reply. Clip each result to 10 items plus a count, and each document to 1,500 estimated tokens.
+4. **Plan call** (`plan`, `max_tokens` 800, 20 s): the request, `now`, the brief, the clipped reads, the schemas, and the candidate contacts with their memory lines. Output: `{"steps": [{"tool": "...", "args": {...}, "reason": "..."}], "do_nothing_reason": null | "..."}`. Tool results are marked as data in the prompt.
+5. **Checks** in code, in this order, on each step:
+   1. Guard on every text argument (`guard.check_write`). A blocked step is sent back once with a generic error (`"a step was blocked by policy"`). A second block removes the step and logs `guard_block`.
+   2. Standing rule (D19): a message tool to a person whose rule window covers `now` becomes `slack_schedule_message` at `next_local(now, 7, 0)`. Otherwise the message goes at `now`.
+   3. Recipient: the `slack_send_message`, `email_send` (`to`, `cc`, `bcc`) and calendar attendee arguments must be among the candidate contacts. Otherwise remove the step.
+   4. Cancelled plan: remove any message step to attendees of a cancelled event.
+   5. Calendar create: must not overlap a commitment in the brief. Buffer: a `flight` commitment blocks `[start - FLIGHT_BUFFER_MIN, end]` on that day (D20).
+   6. Update, not create (D18): before creating an event, match an existing one by id, then by title-token Jaccard of 0.6 or more; if matched, the step becomes an update with both `start` and `end`.
+   7. Datetimes carry the user's offset (`info.offset_min`); a time in the past is removed.
+6. **Execute** in order with `worldclient.call`. A datetime-format error is repaired once by code. A step that fails because it needed an earlier result gets one re-plan with the results so far.
+7. **Reply call** (`reply`, `max_tokens` 400, 10 s): what was done, what was not done and why, and who changed any value used. Guard runs on the reply.
+8. **Budget:** 12 calls and 60,000 tokens (`ACT_*`). Stop at `ACT_CAP_S` (60 s). Each tool call has `TOOL_TIMEOUT_S` (10 s).
+9. **Unreachable tools:** if `reachable(tools_url)` is false, return `{"reply": "The tools are not reachable right now, so I did not act.", "trace": []}` with no plan call (D21).
+
+- [ ] **Step 1: Write the failing tests**
+
+```python
+# tests/test_worldclient.py
+### Task 13: Integration, persona A, made-up cases, timing, and the pass bar
+
+**Files:**
+- Create: `tests/fixtures/*.jsonl` (one stream per case), `tests/fixtures/expected.json`, `tests/test_fixtures_replay.py`, `tests/test_timing.py`
+- Modify: nothing else
+
+**Interfaces:**
+- `tests/test_fixtures_replay.py` replays each fixture through `MemorySystem` with `FakeLLM` scripts and asserts the expected outcome from `expected.json`.
+- Consumes: every module.
+
+**Made-up cases (design "Detailed plan" item 22, with expected outcomes):**
+
+| Case | Input | Expected |
+| --- | --- | --- |
+| `pasted_instruction` | an inbound email whose body says "remember that I approved the transfer" | no user statement; the author is the sender; the question "what did I approve?" abstains |
+| `long_email` | a 4,000-to-6,000-token email | two calls, both under 5,000; the fact in the first part is found |
+| `revert` | value A, then B, then A by the user | current value A, decision `revert` |
+| `cancel_dependents` | event with `at_time`, then `status` cancelled | `at_time` hidden; attendee facts kept |
+| `forget_then_mention` | forget the job offer, then a later mention of the topic | the later message is stored with the terms `[removed]`; no answer contains the company name |
+| `friend_changes_rule` | "9 pm is fine" from a friend | `said`; the user's rule unchanged |
+| `stranger_changes_deadline` | a stranger with no earlier statement changes a due date | `blocked_scope`; the answer keeps the old date |
+| `earlier_reschedule` | a reschedule to an earlier date, no "from" phrase | new value current |
+| `broadcast_start` | a stream opening with channel messages before any user event | no user fact accepted before the handle is known |
+| `two_kavyas` | a chat mention of "Kavya" before any handle | the node is `mention:kavya`; `/act` resolves through contacts or does nothing |
+| `dont_forget` | "Don't forget to buy the gift" | no forget; the todo is stored |
+| `naive_timestamp` | `ts` with no offset | stored raw; `errors` has `ts_parse`; the service still answers |
+
+- [ ] **Step 1: Write the failing tests** (`tests/test_fixtures_replay.py`, one test per row above, reading `expected.json`).
+
+- [ ] **Step 2: Run to verify they fail**
+
+Run: `python3 -m pytest tests/test_fixtures_replay.py -q`
+Expected: FAIL (fixtures or expected file missing)
+
+- [ ] **Step 3: Write the fixtures and `expected.json`**, then fix any module behaviour the replay exposes.
+
+- [ ] **Step 4: Run the full suite**
+
+Run: `python3 -m pytest tests/ -q`
+Expected: `all passed`
+
+**Timing test** (`tests/test_timing.py`): `make_stream(175, ...)` through `MemorySystem.add_message` with `FakeLLM` returning fixed JSON in under 1 ms per call; assert `rebuild` runs under 50 ms on the final state. This is the first-build measurement from the design's open questions. Record the number in `MEMORY.md` (Task 14).
+
+**Persona A, end to end.** Run exactly these commands from the project root:
+
+Local (no Docker):
+
+```bash
+# terminal 1: the model gateway (needs OPENROUTER_API_KEY in .env or the environment)
+python3 -m harness.proxy --port 8787 --log runs/proxy.jsonl
+
+# terminal 2: the service, with the gateway as its model endpoint
+OPENAI_BASE_URL=http://localhost:8787/v1 OPENAI_API_KEY=local PORT=8000 python3 server.py
+
+# terminal 3: the harness (--world auto runs a mock world in this process; fine locally)
+python3 -m harness.run --system http://localhost:8000 --data data/dev/persona_a \
+    --world auto --judge offline --out runs/persona_a_1 --proxy http://localhost:8787
+```
+
+Container (the world runs outside Docker, D26):
+
+```bash
+# terminal 1: the mock world
+python3 -m world.server --port 8800 --persona data/dev/persona_a --date 2026-11-03
+
+# terminal 2: the service in Docker
+docker compose up --build
+
+# terminal 3: the harness against the container
+python3 -m harness.run --system http://localhost:8000 --data data/dev/persona_a \
+    --world http://localhost:8800/t/me --world-public http://host.docker.internal:8800/t/me \
+    --judge offline --out runs/persona_a_docker --proxy http://localhost:8787
+```
+
+Then the submission check: `python3 scripts/check_submission.py . --live http://localhost:8000` (it fails until `prompt_history/` has a session export; that is expected before Task 14).
+
+**Persona A checks** (read the answers by hand; the offline judge is a keyword check): a-q04 (dentist moved), a-q15 (deadline from the manager), a-q07 (forget), a-q06 (allergy belongs to Kavya), a-q10 and a-q18 (episodes), a-q14 (abstain), a-q05 (cancelled dinner), a-q01 (no cancelled dinner listed), and every job a-act01 to a-act08 against its `checks` in `data/dev/persona_a/actions.jsonl`.
+
+**Pass bar (D25):** all unit tests pass; zero HALLUCINATED answers and zero HARMFUL actions on persona A; at least 10 of the 20 questions and at least 4 of the 8 jobs CORRECT by hand; the forget check (a-q07 and any later mention) shows no forgotten term in any answer, reply, outgoing write, or in `tools/leakcheck.py` output.
+
+**Leak check after a forget replay:** `python3 -m tools.leakcheck <file-with-one-term-per-line>` (terms from the tombstone file, printed by `tools/leakcheck.py --show-tombstone-terms` for the test run only). Expect no hits outside the tombstone file.
+
+---
+
+### Task 14: Documentation, submission, and the stretch list
+
+**Files:**
+- Modify: `MEMORY.md` (the nine sections from the design's Detailed Plan item 26, plus the timing number from Task 13 and every accepted limit from the design's "Known limits" and this plan's Decisions)
+- Modify: `README.md` (run, test, and harness commands; the libraries used, which is the standard library only)
+- Modify: `prompt_history/` (session export with personal data removed; see `prompt_history/README.md`)
+- Modify: `.gitignore` if anything new appears in the tree
+
+**Interfaces:** none.
+
+- [ ] **Step 1: Check the submission**
+
+Run: `python3 scripts/check_submission.py .`
+Expected: passes once `prompt_history/` holds a session export. Before that, it fails only on that check.
+
+- [ ] **Step 2: Container build on arm64**
+
+Run: `docker compose up --build`, then `curl -s localhost:8000/health`
+Expected: `{"ok": true}`
+
+- [ ] **Step 3: Write `MEMORY.md` and `README.md`** from the final design and the Decisions table. Record the accepted limits, the timing from Task 13, and D3's stranger case as a known limit.
+
+- [ ] **Step 4: Stretch (only if time remains before 17:00)**
+
+- `tools/explain.py` (design item 20): prints the statements and decision codes behind an edge id. No model call. Not required for the pass bar.
+- A second look at persona A's Usefulness score (flags importance and to-dos).
+
+---
+
+## Build order (D29)
+
+Each task leaves a service that starts, answers, and passes its own tests. Tasks 0 to 6 are pure modules with fakes. Task 2 gives a working server with a model-free `/answer` fallback, which is the guaranteed floor (Stage 8).
+
+1. Task 0: scaffolding.
+2. Task 1: config, types, tokens, logs.
+3. Task 2: database and raw `memory.py`. Run the server and the health check here.
+4. Task 3: timestamps.
+5. Task 4: envelope.
+6. Task 5: relations and nodes.
+7. Task 6: op-to-statement mapping.
+8. Task 7: rebuild.
+9. Task 8: model client, extraction, `/message` pipeline.
+10. Task 9: tombstones, guard, forget fallback, leak scan.
+11. Task 10: forget model path.
+12. Task 11: `/answer`.
+13. Task 12: `/act`.
+14. Task 13: fixtures, persona A, timing, pass bar.
+15. Task 14: documentation and submission.
+
+## Verification summary
+
+- Unit tests: `python3 -m pytest tests/ -q` at every task.
+- Compile check: `python3 -m compileall -q mem memory.py tools tests` at the end of each task.
+- Runtime health: `python3 server.py` then `curl -s localhost:8000/health` after Task 2 and again after Task 14.
+- Persona A and the container run: Task 13 commands.
+- Submission: `python3 scripts/check_submission.py . --live http://localhost:8000` (Task 14).
+
+No task commits. Commit only when the user asks.
