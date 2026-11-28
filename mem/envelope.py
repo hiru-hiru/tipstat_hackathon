@@ -8,7 +8,7 @@ from mem.config import SHORT_TURN_WORDS
 from mem.types import HandleInfo, Route
 
 _FORGET = re.compile(
-    r"(forget (what|about|that|everything|the)|don'?t keep (that|this|it)|delete what i (said|told))",
+    r"((?<!don't )(?<!dont )(?<!don’t )forget (what|about|that|everything|the)|don'?t keep (that|this|it)|delete what i (said|told))",
     re.IGNORECASE,
 )
 _CHANGE_WORDS = {"moved", "cancelled", "changed", "due", "deadline", "postponed"}
