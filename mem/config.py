@@ -32,3 +32,13 @@ OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 MODEL = os.environ.get("MODEL", "deepseek/deepseek-v4.1-flash")
 # APP_KEYWORDS is added in Task 12.
+APP_KEYWORDS = {
+    "slack": ["slack", "dm", "message", "tell", "ping", "send", "channel", "let", "know", "remind them"],
+    "calendar": ["meeting", "1:1", "dinner", "dentist", "event", "calendar", "move", "reschedule", "decline",
+                 "free", "schedule", "appointment", "flight", "call", "lunch", "tonight", "tomorrow"],
+    "email": ["email", "mail", "reply", "inbox", "thread"],
+    "docs": ["doc", "document", "comment", "notes"],
+    "tasks": ["ticket", "task", "issue", "jira", "key"],
+    "reminders": ["remind", "reminder"],
+    "contacts": ["always"],
+}
