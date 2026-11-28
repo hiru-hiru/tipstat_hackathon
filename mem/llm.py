@@ -77,3 +77,26 @@ def call(kind: str, messages: list[dict]) -> LLMResult:
             return done(False, None, "json_invalid")
         return done(True, js, None)
     return done(True, content.strip(), None)
+
+
+def safe_call(client, kind: str, messages: list[dict]) -> LLMResult:
+    """Call `client.call` and always return an LLMResult. Accepts a client that returns a plain
+    string (test fakes) or raises: a raised timeout becomes `timeout`, anything else `http_error`."""
+    est = tokens.estimate_messages(messages)
+    t0 = time.monotonic()
+
+    def done(ok, text, err):
+        return LLMResult(ok, text, err, int((time.monotonic() - t0) * 1000), est)
+
+    try:
+        r = client.call(kind, messages)
+    except (TimeoutError, socket.timeout):
+        return done(False, None, "timeout")
+    except Exception:
+        return done(False, None, "http_error")
+    if isinstance(r, LLMResult):
+        return r
+    if not isinstance(r, str) or not r.strip():
+        return done(False, None, "empty")
+    js = extract_json(r)
+    return done(True, js, None) if js is not None else done(False, None, "json_invalid")
