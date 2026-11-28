@@ -11,3 +11,6 @@ hawk-eye-collector*
 tombstones.db
 .pytest_cache/
 .superpowers/
+
+# Local key file (user secret, never commit)
+env
