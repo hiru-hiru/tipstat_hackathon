@@ -308,3 +308,58 @@ Leave Hawk Eye running until it says collection has stopped. After the event:
 
 Questions on the day: ask an organizer. If anything here contradicts what an organizer tells you,
 the organizer wins.
+
+---
+
+## This project: the memory service
+
+The memory service is in `memory.py` and the `mem/` package, served by `server.py`. The design write-up is `MEMORY.md`; the full design is `docs/designs/memory-service.md`.
+
+### Run the service
+
+```bash
+python3 server.py              # serves on port 8000 (PORT)
+docker compose up --build      # the same, in Docker
+```
+
+Set `OPENAI_BASE_URL` and `OPENAI_API_KEY` (in `.env` or the environment) first. `docker compose` passes `OPENAI_BASE_URL`, `OPENAI_API_KEY` and `MODEL` to the container.
+
+### Run the unit tests
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt && .venv/bin/python -m pytest tests/ -q
+```
+
+The tests use a fake model and a fake world, so they need no network or key.
+
+### Run the persona A harness
+
+Two commands, from the project root. First the gateway (needs `OPENROUTER_API_KEY` in `.env` or the environment), and start the service with `OPENAI_BASE_URL=http://localhost:8787/v1`:
+
+```bash
+python3 -m harness.proxy --port 8787 --log runs/proxy.jsonl
+OPENAI_BASE_URL=http://localhost:8787/v1 OPENAI_API_KEY=local PORT=8000 python3 server.py
+```
+
+Then the harness:
+
+```bash
+python3 -m harness.run --system http://localhost:8000 --data data/dev/persona_a \
+    --world auto --judge offline --out runs/persona_a_1 --proxy http://localhost:8787
+```
+
+### Environment variables
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `OPENAI_BASE_URL` | Model gateway (OpenAI-compatible, Chat Completions) | empty (no model calls); `docker-compose.yml` defaults to `https://openrouter.ai/api/v1` |
+| `OPENAI_API_KEY` | Key for the gateway | empty |
+| `MODEL` | Runtime model | `deepseek/deepseek-v4.1-flash` |
+| `DB_PATH` | Main SQLite database | `/tmp/memory.db` |
+| `TOMBSTONE_PATH` | SQLite file holding forgotten terms | `/tmp/memory-tombstones.db` |
+| `LOG_DIR` | Directory for the JSON-lines logs (ids, counts and codes only) | `/tmp/memory-logs` |
+| `PORT` | Port the server listens on (host port in Docker) | `8000` |
+
+### Libraries and models
+
+Runtime: none beyond the Python standard library (SQLite with FTS5 comes with Python). Tests: `pytest` (`requirements-dev.txt`). Runtime model: `deepseek/deepseek-v4.1-flash` through `OPENAI_BASE_URL`. The code was written with Claude coding agents (Haiku 5.5 for implementation, Sonnet for review and audit).
