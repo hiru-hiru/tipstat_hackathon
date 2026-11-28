@@ -1,0 +1,2 @@
+{"id": "m001", "ts": "2026-11-03T09:00:00+05:30", "type": "chat", "turns": [{"role": "user", "content": "The dentist appointment is on Friday 6 November at 6 pm"}, {"role": "assistant", "content": "Noted."}]}
+{"id": "m002", "ts": "2026-11-03T10:00:00+05:30", "type": "chat", "turns": [{"role": "user", "content": "The dentist moved my appointment to Thursday 5 November at 4 pm"}, {"role": "assistant", "content": "Noted."}]}

@@ -1,0 +1,3 @@
+{"id": "m001", "ts": "2026-11-03T08:00:00+05:30", "type": "event", "source": "user", "data": {"id": "u1", "from": "@hiru", "text": "Hello"}}
+{"id": "m002", "ts": "2026-11-03T09:00:00+05:30", "type": "chat", "turns": [{"role": "user", "content": "Rule: do not message Priya after 9 pm at night, ever"}, {"role": "assistant", "content": "Noted."}]}
+{"id": "m003", "ts": "2026-11-03T10:00:00+05:30", "type": "event", "source": "inbound", "op": "add_message", "data": {"id": "x3", "from": "@priya", "text": "9 pm is fine with me, message me anytime tonight", "ts": "2026-11-03T10:00:00+05:30", "to": ["@hiru"]}}
