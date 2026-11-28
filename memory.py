@@ -75,6 +75,12 @@ class MemorySystem:
             self._conn.close()
             db.reset(config.DB_PATH)
             self._conn = db.open(config.DB_PATH)
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                try:
+                    os.remove(str(config.TOMBSTONE_PATH) + suffix)
+                except FileNotFoundError:
+                    pass
+            self._info = HandleInfo(None, None, None)
 
     def add_message(self, message: dict) -> None:
         """Run the ingest pipeline (raw store, rules, one model call at most). Never raises.
