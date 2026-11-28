@@ -5,3 +5,9 @@ __pycache__/
 .venv/
 .DS_Store
 hawk-eye-collector*
+
+*.db
+*.db-journal
+tombstones.db
+.pytest_cache/
+.superpowers/

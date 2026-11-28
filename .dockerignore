@@ -4,3 +4,12 @@ runs/
 __pycache__/
 *.pyc
 .venv/
+
+*.db
+*.db-journal
+tombstones.db
+memory-logs/
+.pytest_cache/
+tests/
+docs/
+data/dev/
