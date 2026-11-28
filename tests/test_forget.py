@@ -109,3 +109,66 @@ def test_name_terms_rules():
         ["Priya Nair", "Cafe Roma"]
     assert forget.name_terms_of("Acme Corp made an offer") == ["Acme Corp"]
     assert forget.name_terms_of("Dinner is on time") == []
+
+
+def _seed_leaky(conn):
+    seed(conn, [{"id": "m016", "text": "Big news, Acme Corp made me a job offer",
+                 "stmts": [("item:acme", "detail", "Acme offer")]},
+                {"id": "m020", "text": "Gym at 7 pm on Monday", "stmts": [("item:gym", "detail", "gym 7 pm")]},
+                {"id": "m030", "text": "Lunch near the Acme office was fine",
+                 "stmts": [("item:lunch", "detail", "lunch at Acme Corp")]}])
+    conn.execute("UPDATE raw_messages SET envelope=? WHERE stream_id='m030'",
+                 ('{"turns": [{"role": "user", "content": "Lunch near the Acme office"}]}',))
+    conn.execute("UPDATE statements SET user_quote='near Acme Corp', keywords='acme lunch' WHERE stream_id='m030'")
+    conn.execute("UPDATE nodes SET display_name='Acme Corp lunch', aliases='[\"Acme spot\"]' WHERE key='item:lunch'")
+    conn.execute("INSERT INTO meta(key, value) VALUES ('last_assistant_turn', 'Congrats on the Acme Corp news')")
+    conn.commit()
+
+
+REQ2 = dict(REQ, text="forget the Acme Corp job offer details")
+
+
+def _dump(conn):
+    parts = []
+    for t in ("raw_messages", "statements", "nodes", "meta", "fts_raw", "fts_stmt", "fts_node"):
+        parts += [str(r) for r in conn.execute(f"SELECT * FROM {t}").fetchall()]
+    return "\n".join(parts).lower()
+
+
+def test_forget_redacts_terms_in_all_remaining_rows(tmp_db, conn, tomb):
+    _seed_leaky(conn)
+    forget.run(conn, tomb, dict(REQ2), None, forget.fts_candidates)
+    dump = _dump(conn)
+    assert "acme" not in dump
+    assert conn.execute("SELECT 1 FROM raw_messages WHERE stream_id='m020'").fetchone()
+    assert "[removed]" in conn.execute("SELECT text FROM raw_messages WHERE stream_id='m030'").fetchone()[0]
+
+
+def test_leak_scan_hit_reruns_redaction_and_rescans(tmp_db, conn, tomb, monkeypatch):
+    import json
+    from mem import leakscan
+    _seed_leaky(conn)
+    calls = []
+
+    def fake_scan(paths, terms):
+        calls.append(1)
+        return ["planted"] if len(calls) == 1 else []
+    monkeypatch.setattr(leakscan, "scan", fake_scan)
+    redactions = []
+    orig = forget._redact_remaining
+    monkeypatch.setattr(forget, "_redact_remaining", lambda *a, **k: (redactions.append(1), orig(*a, **k))[1])
+    forget.run(conn, tomb, dict(REQ2), None, forget.fts_candidates)
+    assert len(calls) == 2 and len(redactions) == 2
+    rec = json.loads(open(tmp_db["LOG_DIR"] + "/forget.jsonl").read().splitlines()[-1])
+    assert rec["scan_hits"] == 0
+
+
+def test_leak_scan_hit_that_persists_is_logged(tmp_db, conn, tomb, monkeypatch):
+    import json
+    from mem import leakscan
+    _seed_leaky(conn)
+    monkeypatch.setattr(leakscan, "scan", lambda paths, terms: ["planted"])
+    forget.run(conn, tomb, dict(REQ2), None, forget.fts_candidates)
+    rec = json.loads(open(tmp_db["LOG_DIR"] + "/forget.jsonl").read().splitlines()[-1])
+    assert rec["scan_hits"] == 1
+    assert "scan_hits_remaining" in open(tmp_db["LOG_DIR"] + "/errors.jsonl").read()

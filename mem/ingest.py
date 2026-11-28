@@ -132,7 +132,8 @@ def _resolve_node(conn, st) -> None:
         st.subject_node = nodes.find_or_create(conn, kind, key, st.node_name)
 
 
-def _write_statement(conn, st, sid: str, author: str, seq: int, candidates, offset: int) -> None:
+def _write_statement(conn, st, sid: str, author: str, seq: int, candidates, offset: int,
+                     pending: list | None = None) -> None:
     st.stream_id, st.author, st.seq = sid, author, seq
     _resolve_node(conn, st)
     sid_row = statements.insert_statement(conn, st)
@@ -144,7 +145,20 @@ def _write_statement(conn, st, sid: str, author: str, seq: int, candidates, offs
                 and any(c.id == int(ref[1:]) for c in candidates):
             who = ref[1:]
         if _HHMM.match(str(rule.get("window_start", ""))) and _HHMM.match(str(rule.get("window_end", ""))):
-            statements.insert_rule(conn, sid_row, {**rule, "who_node_ref": who, "action": "message"}, offset)
+            if who is None and conn.execute("SELECT 1 FROM nodes WHERE id=? AND kind='person'",
+                                            (st.subject_node,)).fetchone():
+                who = str(st.subject_node)
+            # the rules row is written after rebuild, and only if the statement was accepted (G2)
+            if pending is not None:
+                pending.append((sid_row, {**rule, "who_node_ref": who, "action": "message"}, offset))
+
+
+def _commit_rules(conn, pending: list) -> None:
+    for sid_row, rule, offset in pending:
+        for (sup,) in conn.execute("SELECT support FROM edges WHERE relation='standing_rule'").fetchall():
+            if sid_row in json.loads(sup or "[]"):
+                statements.insert_rule(conn, sid_row, rule, offset)
+                break
 
 
 def message(conn, tomb, msg: dict, info: HandleInfo, llm) -> IngestResult:
@@ -206,9 +220,10 @@ def message(conn, tomb, msg: dict, info: HandleInfo, llm) -> IngestResult:
     finish = "ok"
     offset = info.offset_min if info.offset_min is not None else offset_min(now)
     is_forget_flag = False
+    pending: list = []
     if route.kind == "rule":
         for st in statements.ops_to_statements(msg, info, conn):
-            _write_statement(conn, st, sid, author, seq, [], offset)
+            _write_statement(conn, st, sid, author, seq, [], offset, pending)
             written += 1
     elif route.kind == "model":
         parts, truncated = _parts(msg, text)
@@ -257,11 +272,11 @@ def message(conn, tomb, msg: dict, info: HandleInfo, llm) -> IngestResult:
                 _log("errors", {"stage": "forget_failed", "error": "exception", "fallback_ran": False,
                                 "raw_stored": True, "stream_id": sid})
         for st in kept:
-            _write_statement(conn, st, sid, author, seq, part_cands, offset)
+            _write_statement(conn, st, sid, author, seq, part_cands, offset, pending)
             written += 1
         if msg.get("op") and finish == "ok":
             for st in statements.ops_to_statements(msg, info, conn):
-                _write_statement(conn, st, sid, author, seq, [], offset)
+                _write_statement(conn, st, sid, author, seq, [], offset, pending)
                 written += 1
     else:
         finish = "no_extraction"
@@ -269,6 +284,7 @@ def message(conn, tomb, msg: dict, info: HandleInfo, llm) -> IngestResult:
     # 7. rebuild
     if written:
         _rebuild(conn, sid, now)
+        _commit_rules(conn, pending)
 
     # 8. log
     res.stmts_written, res.stmts_dropped, res.calls = written, dropped, calls

@@ -104,6 +104,45 @@ def _rebuild_fts(conn) -> None:
                      (nid, " ".join([name, *json.loads(aliases)])))
 
 
+def _redact_json(v, terms):
+    if isinstance(v, str):
+        return guard.redact(v, terms)
+    if isinstance(v, list):
+        return [_redact_json(x, terms) for x in v]
+    if isinstance(v, dict):
+        return {k: _redact_json(x, terms) for k, x in v.items()}
+    return v
+
+
+def _redact_remaining(conn, terms) -> None:
+    """Replace the forgotten terms with [removed] in every surviving row, then rebuild FTS. No commit."""
+    terms = [t for t in terms if t]
+    if not terms:
+        return
+    for sid, text, env in conn.execute("SELECT stream_id, text, envelope FROM raw_messages").fetchall():
+        try:
+            new_env = json.dumps(_redact_json(json.loads(env), terms), ensure_ascii=False) if env else env
+        except ValueError:
+            new_env = guard.redact(env, terms)
+        new_text = guard.redact(text, terms) if text else text
+        if new_text != text or new_env != env:
+            conn.execute("UPDATE raw_messages SET text=?, envelope=? WHERE stream_id=?", (new_text, new_env, sid))
+    for sid, value, quote, kw in conn.execute("SELECT id, value, user_quote, keywords FROM statements").fetchall():
+        nv, nq, nk = (guard.redact(x, terms) if x else x for x in (value, quote, kw))
+        if (nv, nq, nk) != (value, quote, kw):
+            conn.execute("UPDATE statements SET value=?, user_quote=?, keywords=? WHERE id=?", (nv, nq, nk, sid))
+    for nid, name, aliases in conn.execute("SELECT id, display_name, aliases FROM nodes").fetchall():
+        new_aliases = json.dumps([guard.redact(a, terms) for a in json.loads(aliases)], ensure_ascii=False)
+        new_name = guard.redact(name, terms)
+        if (new_name, new_aliases) != (name, aliases):
+            conn.execute("UPDATE nodes SET display_name=?, aliases=? WHERE id=?", (new_name, new_aliases, nid))
+    for key, value in conn.execute("SELECT key, value FROM meta WHERE key != 'schema_version'").fetchall():
+        nv = guard.redact(value, terms) if value else value
+        if nv != value:
+            conn.execute("UPDATE meta SET value=? WHERE key=?", (nv, key))
+    _rebuild_fts(conn)
+
+
 def _load_statements(conn) -> list[Statement]:
     rows = conn.execute(
         "SELECT id, stream_id, turn, author, subject_node, relation, value, effective_from, modality, "
@@ -331,7 +370,7 @@ def _apply(conn, tomb, request, targets, names, word_terms, path, t0) -> ForgetR
             "AND id NOT IN (SELECT who_node FROM rules WHERE who_node IS NOT NULL)")
         _store_request(conn, request, guard.redact(text, redact_terms))
         n_edges, _ = _rebuild_edges(conn, now)
-        _rebuild_fts(conn)
+        _redact_remaining(conn, redact_terms)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -349,8 +388,24 @@ def _apply(conn, tomb, request, targets, names, word_terms, path, t0) -> ForgetR
 
     db_file = _db_file(conn)
     log_dir = os.environ.get("LOG_DIR", config.LOG_DIR)
-    hits = leakscan.scan([Path(db_file), Path(db_file + "-journal"), Path(log_dir)],
-                         names + list(name_tokens) + word_terms) if db_file else []
+    scan_terms = names + list(name_tokens) + word_terms
+    scan_paths = [Path(db_file), Path(db_file + "-journal"), Path(log_dir)]
+    hits = leakscan.scan(scan_paths, scan_terms) if db_file else []
+    if hits:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            _redact_remaining(conn, redact_terms)
+            conn.commit()
+            conn.execute("VACUUM")
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        hits = leakscan.scan(scan_paths, scan_terms)
+        if hits:
+            _log("errors", {"stage": "forget_leak_scan", "error": "scan_hits_remaining",
+                            "fallback_ran": path == "fallback", "raw_stored": True, "stream_id": sid})
     _log("rebuild", {"trigger": sid, "run_ms": round((time.time() - t0) * 1000, 1),
                      "edges_added": n_edges})
     _log("forget", {"request_stream_id": sid, "path": path, "targets": len(targets),

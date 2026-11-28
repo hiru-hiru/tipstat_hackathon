@@ -204,3 +204,44 @@ def test_real_llm_module_result_is_accepted(tmp_db, conn, tomb, monkeypatch):
             return LLMResult(True, '{"answer": "Friday 6 pm."}', None, 1, 1)
     out = recall.answer(conn, tomb, Ok(), "When is the dentist?", NOW)
     assert out["answer"] == "Friday 6 pm."
+
+
+def _seed_dentist(conn):
+    raw(conn, "m003", "Dentist Friday 6pm")
+    n = node(conn, "Dentist")
+    s = stmt(conn, "m003", n, "at_time", "2026-11-06T18:00", kw="dentist")
+    edge(conn, n, "at_time", "2026-11-06T18:00", "current", [s])
+
+
+def _answer_log(tmp_db):
+    import pathlib
+    p = pathlib.Path(tmp_db["LOG_DIR"]) / "answer.jsonl"
+    return [json.loads(x) for x in p.read_text().splitlines()]
+
+
+def test_answer_writes_one_log_line(tmp_db, conn, tomb):
+    _seed_dentist(conn)
+    llm = FakeLLM({"answer": ['{"answer": "Friday 6 pm."}']})
+    recall.answer(conn, tomb, llm, "When is the dentist?", NOW)
+    (rec,) = _answer_log(tmp_db)
+    assert rec["tombstone_hit"] is False and rec["retrieved_ids"] == 1 and rec["current"] == 1
+    assert rec["replaced"] == 0 and rec["abstained"] is False and rec["fallback"] is False
+    assert rec["guard"] == "none" and rec["est_tokens"] > 0 and isinstance(rec["latency_ms"], int)
+    assert "Friday" not in json.dumps(rec) and "dentist" not in json.dumps(rec).lower()
+
+
+def test_answer_logs_tombstone_hit_and_fallback(tmp_db, conn, tomb):
+    _seed_dentist(conn)
+    tombstones.add(tomb, "m017", ["m016"], "2026-11-03", ["Acme Corp"], [])
+    recall.answer(conn, tomb, FakeLLM({}), "Tell me about Acme Corp", NOW)
+    recall.answer(conn, tomb, FakeLLM({"answer": [RuntimeError("x")]}), "When is the dentist?", NOW)
+    a, b = _answer_log(tmp_db)
+    assert a["tombstone_hit"] is True and a["est_tokens"] == 0
+    assert b["fallback"] is True and b["abstained"] is True
+
+
+def test_huge_question_still_fits_the_answer_budget(tmp_db, conn, tomb):
+    _seed_dentist(conn)
+    llm = FakeLLM({"answer": ["ok"]})
+    recall.answer(conn, tomb, llm, "dentist " + "very long question text " * 3000, NOW)
+    assert tokens.estimate_messages(llm.calls[0][1]) < config.ANSWER_TOKEN_BUDGET

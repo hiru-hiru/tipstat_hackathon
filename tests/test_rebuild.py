@@ -119,3 +119,15 @@ def test_revert_by_stranger_is_plain_accept_not_revert():
     res = rebuild([st(1, "due", "A", node=5), st(2, "due", "B", node=5),
                    st(3, "owner", "@n", node=5), st(4, "due", "A", author="@n", node=5)], {5}, NOW)
     assert res.decisions[4] != "revert"
+
+
+def test_stranger_on_unshared_node_is_blocked_scope():
+    res = rebuild([st(1, "due", "2026-11-20", node=5), st(2, "due", "2026-11-24", author="@stranger", node=5)],
+                  set(), NOW)
+    assert res.decisions[2] == "blocked_scope"
+    assert [e.value for e in current(res, "due")] == ["2026-11-20"]
+
+
+def test_first_statement_on_a_new_node_by_non_user_is_accepted():
+    res = rebuild([st(1, "due", "2026-11-24", author="@tracker", node=7)], set(), NOW)
+    assert res.decisions[1] == "accepted"

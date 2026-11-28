@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import date, timedelta
 
-from mem import config, db, guard, prompts, tokens, tombstones
+from mem import config, db, guard, logs, prompts, tokens, tombstones
 
 FAIL_TEXT = "I could not produce an answer from memory."
 FORGOTTEN_TEXT = "[forgotten at the user's request]"
@@ -18,6 +19,7 @@ _COMPUTE = re.compile(r"\b(how many days|days (?:until|left|to|before|away)|what
 _ISO_DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _ID_REF = re.compile(r"\[(m\d+)\]")
 _LINE_CHARS = 400
+_question_no = 0
 
 
 def _words(q: str) -> list[str]:
@@ -242,13 +244,14 @@ def _evidence(conn, stream_ids, names, words, banned) -> list[dict]:
     return out
 
 
-def answer(conn, tomb, llm, question: str, now) -> dict:
+def _answer(conn, tomb, llm, question: str, now, meta: dict) -> dict:
     question = question or ""
     names, words = tombstones.terms(tomb)
     norm_q = guard.normalise(question)
     banned = set(tombstones.targets(tomb))
     if _hit_terms(norm_q, names) or _hit_terms(norm_q, words):
         ev = [{"message_id": t, "text": FORGOTTEN_TEXT} for t in tombstones.targets(tomb)]
+        meta.update(tombstone_hit=True, abstained=True)
         return {"answer": guard.FIXED_REPLY, "evidence": ev, "trace": []}
 
     ctx = _Ctx(conn)
@@ -265,11 +268,28 @@ def answer(conn, tomb, llm, question: str, now) -> dict:
         budget -= cost
         lines.append(it["line"])
         used.append(it)
-    trace = [i for it in used for i in it["ids"]]
-    header = (f"Today is {now.strftime('%A')} {now.date().isoformat()}.\n"
-              f"Question: {question}\n\nMemory lines:\n")
-    messages = [{"role": "system", "content": prompts.ANSWER_SYSTEM},
+
+    def build(lines, q):
+        header = (f"Today is {now.strftime('%A')} {now.date().isoformat()}.\n"
+                  f"Question: {q}\n\nMemory lines:\n")
+        return [{"role": "system", "content": prompts.ANSWER_SYSTEM},
                 {"role": "user", "content": header + ("\n".join(lines) if lines else "(none)")}]
+
+    # count the input before sending; drop the lowest-ranked lines, then clip the question (D8, G8)
+    spent = 0
+    while tokens.estimate_messages(build(lines, question)) > config.ANSWER_TOKEN_BUDGET - spent and lines:
+        lines.pop()
+        if used and len(lines) < len(computed) + len(used):
+            used.pop()
+    while tokens.estimate_messages(build(lines, question)) > config.ANSWER_TOKEN_BUDGET - spent \
+            and len(question) > 40:
+        question = question[:len(question) * 3 // 4]
+    messages = build(lines, question)
+    trace = [i for it in used for i in it["ids"]]
+    meta.update(retrieved_ids=len(used), est_tokens=tokens.estimate_messages(messages),
+                current=sum(1 for it in used if it["edge"] and it["edge"]["status"] in ("current", "scheduled")),
+                replaced=sum(1 for it in used if it["edge"] and it["edge"]["status"] == "replaced"),
+                abstained=not used)
     top = [it["stream"] for it in used[:3]]
     if not top:  # nothing derived yet: fall back to raw full-text hits
         top = [r[0] for r in _fts(conn, "SELECT stream_id FROM fts_raw WHERE fts_raw MATCH ? "
@@ -280,9 +300,26 @@ def answer(conn, tomb, llm, question: str, now) -> dict:
         text = None
     ans = _parse_answer(text) if text else ""
     if not ans:
+        meta.update(fallback=True, abstained=True)
         return {"answer": FAIL_TEXT, "evidence": _evidence(conn, top, names, words, banned),
                 "trace": trace}
-    ans, _ = guard.clean_answer(ans, names, words)
+    ans, how = guard.clean_answer(ans, names, words)
+    meta["guard"] = how
     cited = [s for s in _ID_REF.findall(ans) if s in {it["stream"] for it in used}]
     return {"answer": ans, "evidence": _evidence(conn, cited + top, names, words, banned)[:3],
             "trace": trace}
+
+
+def answer(conn, tomb, llm, question: str, now) -> dict:
+    global _question_no
+    _question_no += 1
+    t0 = time.monotonic()
+    meta = {"question_no": _question_no, "tombstone_hit": False, "retrieved_ids": 0, "current": 0,
+            "replaced": 0, "est_tokens": 0, "guard": "none", "abstained": False, "fallback": False}
+    try:
+        return _answer(conn, tomb, llm, question, now, meta)
+    finally:
+        try:
+            logs.write("answer", {**meta, "latency_ms": int((time.monotonic() - t0) * 1000)})
+        except Exception:
+            pass

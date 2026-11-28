@@ -75,6 +75,12 @@ class MemorySystem:
             self._conn.close()
             db.reset(config.DB_PATH)
             self._conn = db.open(config.DB_PATH)
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                try:
+                    os.remove(str(config.TOMBSTONE_PATH) + suffix)
+                except FileNotFoundError:
+                    pass
+            self._info = HandleInfo(None, None, None)
 
     def add_message(self, message: dict) -> None:
         """Run the ingest pipeline (raw store, rules, one model call at most). Never raises.
@@ -97,7 +103,14 @@ class MemorySystem:
                 finally:
                     tomb.close()
             return
-        except Exception:
+        except Exception as exc:
+            # record why the pipeline failed (class name only, never the text), then store raw
+            try:
+                cls = re.sub(r"[^a-z_]", "", type(exc).__name__.lower())[:40] or "unknown"
+                logs.write("errors", {"stage": "ingest", "error": cls, "fallback_ran": True,
+                                      "stream_id": str(message.get("id", ""))[:10]})
+            except Exception:
+                pass
             self._store_raw_fallback(message)
 
     def _store_raw_fallback(self, message: dict) -> None:

@@ -307,3 +307,97 @@ def test_unreachable_tools_no_plan_call(env):
     out = run(env, w, llm, "Let Nikhil know")
     assert out == {"reply": "The tools are not reachable right now, so I did not act.", "trace": []}
     assert llm.calls == [] and w.calls == []
+
+
+NIGHT = datetime(2026, 11, 10, 22, 30, tzinfo=IST)
+
+
+def test_scheduled_message_inside_blocked_window_moves_to_morning(env):
+    _rule(env[0])
+    w = make_world()
+    llm = FakeLLM({"plan": [plan(("slack_schedule_message", {"to": "@rohan", "text": "dinner",
+                                                              "send_at": "2026-11-10T23:00:00+05:30"}))],
+                   "reply": ["Scheduled."]})
+    run(env, w, llm, "Message Rohan about dinner", now=NIGHT)
+    assert sent(w, "slack_schedule_message") == [{"to": "@rohan", "text": "dinner",
+                                                   "send_at": "2026-11-11T07:00:00+05:30"}]
+
+
+def test_scheduled_message_outside_window_is_kept(env):
+    _rule(env[0])
+    w = make_world()
+    llm = FakeLLM({"plan": [plan(("slack_schedule_message", {"to": "@rohan", "text": "dinner",
+                                                              "send_at": "2026-11-11T09:00:00+05:30"}))],
+                   "reply": ["Scheduled."]})
+    run(env, w, llm, "Message Rohan about dinner", now=NIGHT)
+    assert sent(w, "slack_schedule_message")[0]["send_at"] == "2026-11-11T09:00:00+05:30"
+
+
+def test_channel_message_about_the_person_is_covered_by_the_rule(env):
+    _rule(env[0])
+    w = make_world()
+    llm = FakeLLM({"plan": [plan(("slack_send_message", {"to": "#rohan-team", "text": "dinner at 8"}))],
+                   "reply": ["Scheduled."]})
+    run(env, w, llm, "Post in #rohan-team about Rohan's dinner", now=NIGHT)
+    assert sent(w) == []
+    assert sent(w, "slack_schedule_message")[0]["send_at"] == "2026-11-11T07:00:00+05:30"
+
+
+def test_rule_ending_after_1300_drops_the_step(env):
+    conn = env[0]
+    n = node(conn, "person", "handle:@rohan", "Rohan Das")
+    sid = statement(conn, n, "standing_rule", "no messages")
+    conn.execute("INSERT INTO rules VALUES (?,?,?,?,?,?)", (sid, n, "message", "21:00", "14:00", 330))
+    edge(conn, n, "standing_rule", "x", support=[sid])
+    w = make_world()
+    llm = FakeLLM({"plan": [plan(("slack_send_message", {"to": "@rohan", "text": "hi"}))],
+                   "reply": ["Not sent."]})
+    run(env, w, llm, "Message Rohan hi", now=NIGHT)
+    assert w.calls and sent(w) == [] and sent(w, "slack_schedule_message") == []
+
+
+def test_tool_results_and_trace_are_guarded(env):
+    tombstones.add(env[1], "m050", [], "2026-11-02", ["Acme"], [])
+    events = [{"id": "evt_1", "title": "Acme interview prep", "start": "2026-11-03T15:00:00+05:30",
+               "end": "2026-11-03T16:00:00+05:30"}]
+    w = make_world(events)
+    llm = FakeLLM({"plan": [plan(nothing="n/a")], "reply": ["ok"]})
+    out = run(env, w, llm, "What is on my calendar today? Tell Nikhil")
+    assert "Acme" not in json.dumps(llm.calls[0][1])
+    assert "Acme" not in json.dumps(out["trace"])
+    assert "[removed]" in json.dumps(out["trace"])
+
+
+def _extra_world(**handlers):
+    base = {"tasks_get": lambda a: {"key": a["key"], "title": "Fix login", "status": "open"},
+            "email_search": lambda a: [{"thread_id": "th_9", "subject": "Budget"}],
+            "email_read_thread": lambda a: {"thread_id": a["thread_id"], "messages": ["x " * 4000]},
+            "docs_read": lambda a: {"doc_id": a["doc_id"], "text": "body"}}
+    base.update(handlers)
+    w = make_world(extra=base)
+    w.schemas = SCHEMAS + [sch("tasks_get", "key"), sch("email_search", "query"),
+                           sch("email_read_thread", "thread_id"), sch("docs_read", "doc_id")]
+    return w
+
+
+def test_ticket_key_in_request_is_read(env):
+    w = _extra_world()
+    llm = FakeLLM({"plan": [plan(nothing="n/a")], "reply": ["ok"]})
+    run(env, w, llm, "Update ticket PAY-142 with the new status")
+    assert ("tasks_get", {"key": "PAY-142"}) in w.calls
+    assert "Fix login" in json.dumps(llm.calls[0][1])
+
+
+def test_reply_reads_top_thread_clipped(env):
+    w = _extra_world()
+    llm = FakeLLM({"plan": [plan(nothing="n/a")], "reply": ["ok"]})
+    out = run(env, w, llm, "Reply to the Budget email from Nikhil")
+    assert ("email_read_thread", {"thread_id": "th_9"}) in w.calls
+    assert "[clipped]" in json.dumps(llm.calls[0][1])
+
+
+def test_doc_id_in_request_is_read(env):
+    w = _extra_world()
+    llm = FakeLLM({"plan": [plan(nothing="n/a")], "reply": ["ok"]})
+    run(env, w, llm, "Add a comment on the doc doc_77 about timing")
+    assert ("docs_read", {"doc_id": "doc_77"}) in w.calls
